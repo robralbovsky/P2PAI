@@ -1,0 +1,22 @@
+{
+  "name": "@p2pai/host-agent",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "bin": { "p2pai-agent": "src/index.ts" },
+  "scripts": {
+    "start": "tsx src/index.ts",
+    "typecheck": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@p2pai/shared": "*",
+    "ws": "^8.18.0",
+    "zod": "^4.1.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.4",
+    "@types/ws": "^8.5.12",
+    "tsx": "^4.20.0",
+    "typescript": "^5.9.3"
+  }
+}

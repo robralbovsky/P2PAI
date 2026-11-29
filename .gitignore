@@ -1,0 +1,27 @@
+# Dependencies
+node_modules/
+
+# Secrets (keep the *.example templates)
+.env
+.env.*
+!.env.example
+
+# Databases
+*.db
+*.db-*
+*.sqlite
+*.sqlite3
+*.sqlite-*
+orchestrator/data/
+
+# Build output
+.next/
+out/
+dist/
+*.tsbuildinfo
+next-env.d.ts
+
+# OS / logs
+*.log
+.DS_Store
+Thumbs.db

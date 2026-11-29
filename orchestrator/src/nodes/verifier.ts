@@ -1,0 +1,160 @@
+// Hardware verification. Benchmarks are indistinguishable from paid jobs on the wire.
+//  1. Nonce echo   → proves a real instruction-following model produced the output.
+//  2. Throughput   → measured server-side; too slow = not useful, faster than the memory-bandwidth
+//                    ceiling of the *claimed* chip = hardware claim is false → quarantine.
+// Passive checks: every real job's throughput is also checked against the ceiling.
+import { randomInt } from "node:crypto";
+import type { InferFrame } from "@p2pai/shared";
+import type { Config } from "../config";
+import type { Store } from "../db/store";
+import { measuredTps, runAttempt, describeOutcome } from "../inference/attempt";
+import { log } from "../log";
+import { newId } from "../util/ids";
+import { creditUsage } from "../util/tokens";
+import { ceilingTps, fitsInMemory } from "./hardware-profiles";
+import type { Registry } from "./registry";
+import type { NodeSession } from "./session";
+
+const CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+const normalize = (s: string) => s.toUpperCase().replace(/[^A-Z0-9]/g, "");
+
+export function makeNonce(): string {
+  const pick = () => Array.from({ length: 4 }, () => CODE_ALPHABET[randomInt(CODE_ALPHABET.length)]).join("");
+  return `${pick()}-${pick()}`;
+}
+
+export class Verifier {
+  private timer: NodeJS.Timeout | undefined;
+  private readonly minTps = Number(process.env.P2P_MIN_TPS ?? 3);
+
+  constructor(private readonly store: Store, private readonly registry: Registry, private readonly cfg: Config) {}
+
+  start() {
+    this.timer = setInterval(() => this.tick(), 2_000);
+    this.registry.on("connected", () => setImmediate(() => this.tick()));
+  }
+
+  stop() {
+    clearInterval(this.timer);
+  }
+
+  private tick() {
+    const now = Date.now();
+    for (const s of this.registry.online()) {
+      if (s.verifying || s.quarantined || now < s.nextBenchAt) continue;
+      if (!s.availability.available || s.activeJobs >= s.maxConcurrency || !s.models.length) continue;
+      s.verifying = true;
+      this.benchmark(s)
+        .catch((err) => log.error("benchmark crashed", { nodeId: s.id, err: String(err) }))
+        .finally(() => {
+          s.verifying = false;
+        });
+    }
+  }
+
+  /** Returns false if the node got quarantined. */
+  async checkThroughput(s: NodeSession, modelId: string, tps: number): Promise<boolean> {
+    const model = s.model(modelId);
+    const ceiling = ceilingTps(s.hardware, model);
+    if (ceiling !== null && tps > ceiling * this.cfg.spoofTolerance) {
+      await this.registry.quarantine(
+        s,
+        `measured ${tps.toFixed(1)} tok/s on ${modelId} exceeds physical ceiling ${ceiling.toFixed(1)} tok/s for claimed ${s.hardware.chip}`,
+      );
+      return false;
+    }
+    s.tps[modelId] = s.tps[modelId] === undefined ? tps : s.tps[modelId]! * 0.7 + tps * 0.3;
+    await this.store.setNodeTps(s.id, modelId, tps);
+    return true;
+  }
+
+  async benchmark(s: NodeSession): Promise<void> {
+    // Smallest model: fastest to load, least disruptive to the host.
+    const model = [...s.models].sort((a, b) => (a.sizeBytes ?? 0) - (b.sizeBytes ?? 0))[0];
+    if (!model) return;
+    if (!fitsInMemory(s.hardware, model)) {
+      log.warn("model larger than claimed memory", { nodeId: s.id, model: model.id });
+    }
+    const code = makeNonce();
+    const frame: InferFrame = {
+      type: "infer",
+      requestId: newId("bench"),
+      model: model.id,
+      messages: [
+        { role: "system", content: "You are a precise assistant. Follow the instructions exactly." },
+        {
+          role: "user",
+          content: `Write the code ${code} on the first line. On the second line write the numbers from 1 to 30 separated by spaces. Output nothing else.`,
+        },
+      ],
+      params: { temperature: 0, max_tokens: 128, seed: 7 },
+      continuation: null,
+    };
+    log.info("benchmark start", { nodeId: s.id, model: model.id });
+    const r = await runAttempt(s, frame, {
+      firstTokenTimeoutMs: this.cfg.firstTokenTimeoutMs + 60_000,
+      stallTimeoutMs: this.cfg.stallTimeoutMs,
+      signal: new AbortController().signal,
+    });
+    const o = r.outcome;
+
+    if (o.kind === "disconnect" || o.kind === "send_failed" || o.kind === "aborted") {
+      s.nextBenchAt = Date.now() + 30_000; // no verdict; try again soon
+      return;
+    }
+    if (o.kind === "error" && o.message.startsWith("busy")) {
+      s.nextBenchAt = Date.now() + 15_000;
+      return;
+    }
+
+    const { reported, credited } = creditUsage({
+      reported: o.kind === "done" ? o.usage : null,
+      messages: frame.messages,
+      continuation: null,
+      deliveredText: r.text,
+      chunkCount: r.chunkCount,
+    });
+    const tps = measuredTps(r, credited.completionTokens);
+    const ceiling = ceilingTps(s.hardware, model);
+    const ttftMs = r.firstTokenAt === null ? null : r.firstTokenAt - r.startedAt;
+
+    let reason: string | null = null;
+    if (o.kind !== "done") reason = describeOutcome(o);
+    else if (!normalize(r.text).includes(normalize(code))) reason = "nonce not echoed (output not from a real model)";
+    else if (tps !== null && tps < this.minTps) reason = `too slow: ${tps.toFixed(1)} tok/s < ${this.minTps}`;
+    const passed = reason === null;
+
+    await this.store.addLedgerEntry({
+      requestId: frame.requestId,
+      nodeId: s.id,
+      model: model.id,
+      kind: "benchmark",
+      partial: o.kind !== "done",
+      reported,
+      credited,
+      durationMs: r.endedAt - r.startedAt,
+      tps,
+    });
+    await this.store.addBenchmark({ nodeId: s.id, model: model.id, passed, reason, tps, ttftMs, ceilingTps: ceiling });
+
+    if (passed && tps !== null && !(await this.checkThroughput(s, model.id, tps))) return;
+
+    if (passed) {
+      s.benchFailures = 0;
+      s.verified = true;
+      s.nextBenchAt = Date.now() + this.cfg.rebenchIntervalMs;
+      this.registry.recordSuccess(s);
+      await this.store.setNodeVerified(s.id, true);
+      await this.store.addNodeEvent(s.id, "bench_passed", { model: model.id, tps, ttftMs, ceiling });
+      log.info("node verified", { nodeId: s.id, model: model.id, tps: tps?.toFixed(1) ?? null, ttftMs, ceilingTps: ceiling?.toFixed(0) ?? null });
+    } else {
+      s.benchFailures++;
+      s.verified = false;
+      s.nextBenchAt = Date.now() + this.cfg.benchRetryMs * Math.min(2 ** (s.benchFailures - 1), 16);
+      await this.store.setNodeVerified(s.id, false);
+      await this.store.addNodeEvent(s.id, "bench_failed", { model: model.id, reason, tps });
+      log.warn("benchmark failed", { nodeId: s.id, model: model.id, reason, retryInMs: s.nextBenchAt - Date.now() });
+    }
+    this.registry.emit("change");
+  }
+}

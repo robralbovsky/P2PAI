@@ -1,0 +1,245 @@
+// The host agent: one outbound WebSocket to the orchestrator (NAT-safe, no open ports),
+// heartbeats, idle gating, local inference, and self-healing reconnects.
+import WebSocket from "ws";
+import {
+  type Availability,
+  type HardwareInfo,
+  type InferFrame,
+  type ModelInfo,
+  OrchestratorFrame,
+  PROTOCOL_VERSION,
+  type AgentFrame,
+  parseFrame,
+} from "@p2pai/shared";
+import { BackendError, type Backend } from "./backends/types";
+import { checkAvailability, type IdlePolicy } from "./idle";
+import { loadIdentity, saveIdentity } from "./identity";
+import { log } from "./log";
+
+export const AGENT_VERSION = "0.1.0";
+
+export interface AgentOptions {
+  /** ws(s)://host:port/ws/host (normalized by the CLI). */
+  url: string;
+  joinToken: string | null;
+  name: string | null;
+  backend: Backend;
+  modelFilter: string[] | null;
+  maxConcurrency: number;
+  idlePolicy: IdlePolicy;
+  identityFile: string;
+  hardware: HardwareInfo;
+}
+
+const AVAILABILITY_POLL_MS = 15_000;
+const MODELS_POLL_MS = 60_000;
+const MAX_BACKOFF_MS = 60_000;
+const FATAL_BACKOFF_MS = 5 * 60_000;
+
+export class HostAgent {
+  private ws: WebSocket | null = null;
+  private readonly jobs = new Map<string, AbortController>();
+  private models: ModelInfo[] = [];
+  private availability: Availability = { available: false, reason: "starting", idleSeconds: null, onBattery: null };
+  private backoffMs = 1000;
+  private nextBackoffOverride: number | null = null;
+  private draining = false;
+  private stopped = false;
+  private nodeId: string | null = null;
+  private timers: NodeJS.Timeout[] = [];
+  private statusTimer: NodeJS.Timeout | undefined;
+  private reconnectTimer: NodeJS.Timeout | undefined;
+  private backendHealthy: boolean | null = null;
+
+  constructor(private readonly opts: AgentOptions) {}
+
+  async start() {
+    await Promise.all([this.refreshModels(), this.refreshAvailability()]);
+    this.timers.push(setInterval(() => void this.refreshModels(), MODELS_POLL_MS));
+    this.timers.push(setInterval(() => void this.refreshAvailability(), AVAILABILITY_POLL_MS));
+    this.connect();
+  }
+
+  /** Graceful stop: refuse new jobs, let in-flight ones finish (bounded), then disconnect. */
+  async stop(timeoutMs = 30_000) {
+    this.draining = true;
+    this.availability = { ...this.availability, available: false, reason: "agent shutting down" };
+    this.sendStatus();
+    const deadline = Date.now() + timeoutMs;
+    while (this.jobs.size && Date.now() < deadline) await new Promise((r) => setTimeout(r, 250));
+    this.stopped = true;
+    for (const t of this.timers) clearInterval(t);
+    clearInterval(this.statusTimer);
+    clearTimeout(this.reconnectTimer);
+    for (const c of this.jobs.values()) c.abort();
+    this.ws?.close(1000, "agent stopped");
+  }
+
+  // ── Local state ──
+
+  private async refreshModels() {
+    try {
+      let models = await this.opts.backend.listModels();
+      if (this.opts.modelFilter) models = models.filter((m) => this.opts.modelFilter!.includes(m.id));
+      if (this.backendHealthy === false) log.info("backend is back", { backend: this.opts.backend.kind });
+      this.backendHealthy = true;
+      if (!models.length) log.warn("backend reports no models", { hint: this.opts.backend.kind === "ollama" ? "ollama pull llama3.2:3b" : "load a model" });
+      this.setModels(models);
+    } catch (err) {
+      if (this.backendHealthy !== false) {
+        log.warn("backend unreachable; serving no models until it returns", {
+          backend: this.opts.backend.kind,
+          url: this.opts.backend.url,
+          err: String(err),
+          hint: this.opts.backend.kind === "ollama" ? "start Ollama (`ollama serve` or the menu-bar app)" : undefined,
+        });
+      }
+      this.backendHealthy = false;
+      this.setModels([]);
+    }
+  }
+
+  private setModels(models: ModelInfo[]) {
+    const changed = JSON.stringify(models) !== JSON.stringify(this.models);
+    this.models = models;
+    if (changed) {
+      log.info("models", { models: models.map((m) => m.id) });
+      this.sendStatus();
+    }
+  }
+
+  private async refreshAvailability() {
+    const next = await checkAvailability(this.opts.idlePolicy, this.draining);
+    const changed = next.available !== this.availability.available || next.reason !== this.availability.reason;
+    this.availability = next;
+    if (changed) {
+      log.info(next.available ? "available for jobs" : "not available", { reason: next.reason });
+      this.sendStatus();
+    }
+  }
+
+  // ── Connection ──
+
+  private send(frame: AgentFrame) {
+    if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify(frame));
+  }
+
+  private sendStatus() {
+    if (!this.nodeId) return;
+    this.send({ type: "status", availability: this.availability, activeJobs: this.jobs.size, models: this.models });
+  }
+
+  private connect() {
+    if (this.stopped) return;
+    const identity = loadIdentity(this.opts.identityFile, this.opts.url);
+    if (!identity && !this.opts.joinToken) {
+      log.error("no saved identity and no join token; pass --join-token (or set P2P_JOIN_TOKEN) for first enrollment");
+      process.exit(2);
+    }
+    log.info("connecting", { url: this.opts.url, nodeId: identity?.nodeId ?? "(new enrollment)" });
+    const ws = new WebSocket(this.opts.url, { handshakeTimeout: 10_000, maxPayload: 8 * 1024 * 1024 });
+    this.ws = ws;
+
+    ws.on("open", () => {
+      this.send({
+        type: "hello",
+        protocolVersion: PROTOCOL_VERSION,
+        agentVersion: AGENT_VERSION,
+        name: this.opts.name,
+        auth: identity ? { nodeId: identity.nodeId, nodeSecret: identity.nodeSecret } : { joinToken: this.opts.joinToken! },
+        joinToken: this.opts.joinToken,
+        hardware: this.opts.hardware,
+        models: this.models,
+        maxConcurrency: this.opts.maxConcurrency,
+        availability: this.availability,
+      });
+    });
+
+    ws.on("message", (raw) => {
+      const frame = parseFrame(OrchestratorFrame, raw.toString());
+      if (!frame) return log.warn("dropping invalid frame from orchestrator");
+      switch (frame.type) {
+        case "welcome":
+          this.nodeId = frame.nodeId;
+          if (frame.nodeSecret) {
+            saveIdentity(this.opts.identityFile, this.opts.url, { nodeId: frame.nodeId, nodeSecret: frame.nodeSecret });
+            log.info("enrolled; identity saved", { nodeId: frame.nodeId, file: this.opts.identityFile });
+          }
+          this.backoffMs = 1000;
+          log.info("connected to orchestrator", { nodeId: frame.nodeId, models: this.models.map((m) => m.id) });
+          clearInterval(this.statusTimer);
+          this.statusTimer = setInterval(() => this.sendStatus(), frame.heartbeatIntervalMs);
+          this.sendStatus();
+          break;
+        case "rejected":
+          log.error("orchestrator rejected this agent", { reason: frame.reason, fatal: frame.fatal });
+          if (frame.fatal) this.nextBackoffOverride = FATAL_BACKOFF_MS;
+          break;
+        case "infer":
+          void this.runJob(frame);
+          break;
+        case "cancel":
+          this.jobs.get(frame.requestId)?.abort();
+          break;
+      }
+    });
+
+    ws.on("close", (code, reason) => {
+      if (this.ws !== ws) return;
+      this.nodeId = null;
+      clearInterval(this.statusTimer);
+      // The orchestrator has already failed these over; stop burning compute on them.
+      for (const c of this.jobs.values()) c.abort();
+      if (this.stopped) return;
+      const delay = this.nextBackoffOverride ?? this.backoffMs * (0.7 + Math.random() * 0.6);
+      this.nextBackoffOverride = null;
+      this.backoffMs = Math.min(this.backoffMs * 2, MAX_BACKOFF_MS);
+      log.warn("disconnected; reconnecting", { code, reason: reason.toString() || undefined, inMs: Math.round(delay) });
+      this.reconnectTimer = setTimeout(() => this.connect(), delay);
+    });
+
+    ws.on("error", (err) => log.warn("socket error", { err: err.message }));
+  }
+
+  // ── Jobs ──
+
+  private async runJob(frame: InferFrame) {
+    const { requestId } = frame;
+    if (this.draining || !this.availability.available || this.jobs.size >= this.opts.maxConcurrency) {
+      return this.send({ type: "job_error", requestId, message: `busy: ${this.availability.reason ?? "at capacity"}`, retryable: true });
+    }
+    if (!this.models.some((m) => m.id === frame.model)) {
+      return this.send({ type: "job_error", requestId, message: `model ${frame.model} not available on this host`, retryable: true });
+    }
+    const controller = new AbortController();
+    this.jobs.set(requestId, controller);
+    const started = Date.now();
+    let chars = 0;
+    try {
+      const result = await this.opts.backend.generate(
+        { model: frame.model, messages: frame.messages, params: frame.params, continuation: frame.continuation },
+        (content) => {
+          if (controller.signal.aborted) return;
+          chars += content.length;
+          this.send({ type: "chunk", requestId, content });
+        },
+        controller.signal,
+      );
+      if (!controller.signal.aborted) {
+        this.send({ type: "done", requestId, finishReason: result.finishReason, usage: result.usage });
+        log.info("job done", { requestId, model: frame.model, ms: Date.now() - started, chars, usage: result.usage });
+      }
+    } catch (err) {
+      if (controller.signal.aborted) {
+        log.info("job cancelled", { requestId });
+      } else {
+        const retryable = err instanceof BackendError ? err.retryable : true;
+        log.warn("job failed", { requestId, err: String(err), retryable });
+        this.send({ type: "job_error", requestId, message: err instanceof Error ? err.message : String(err), retryable });
+      }
+    } finally {
+      this.jobs.delete(requestId);
+      this.sendStatus();
+    }
+  }
+}

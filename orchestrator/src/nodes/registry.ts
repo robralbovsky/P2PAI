@@ -1,0 +1,329 @@
+// Host registry: WebSocket enrollment/auth, liveness, routing selection, health strikes.
+import { EventEmitter } from "node:events";
+import type { IncomingMessage } from "node:http";
+import type { Duplex } from "node:stream";
+import { WebSocketServer, type WebSocket } from "ws";
+import {
+  AgentFrame,
+  type HelloFrame,
+  PROTOCOL_VERSION,
+  parseFrame,
+} from "@p2pai/shared";
+import type { Config } from "../config";
+import type { Store } from "../db/store";
+import { log } from "../log";
+import { newId, newSecret, safeEqual, sha256 } from "../util/ids";
+import { NodeSession } from "./session";
+
+const HELLO_TIMEOUT_MS = 10_000;
+const PING_INTERVAL_MS = 15_000;
+const TOUCH_DB_EVERY_MS = 60_000;
+
+export class Registry extends EventEmitter {
+  readonly sessions = new Map<string, NodeSession>();
+  private readonly wss = new WebSocketServer({ noServer: true, maxPayload: 2 * 1024 * 1024 });
+  private readonly timers: NodeJS.Timeout[] = [];
+  private readonly lastTouch = new Map<string, number>();
+
+  constructor(private readonly store: Store, private readonly cfg: Config) {
+    super();
+    this.setMaxListeners(0);
+    this.wss.on("connection", (ws) => this.onConnection(ws));
+    this.timers.push(setInterval(() => this.sweep(), 5_000));
+    this.timers.push(setInterval(() => this.pingAll(), PING_INTERVAL_MS));
+  }
+
+  handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer) {
+    this.wss.handleUpgrade(req, socket, head, (ws) => this.wss.emit("connection", ws, req));
+  }
+
+  stop() {
+    for (const t of this.timers) clearInterval(t);
+    for (const s of this.sessions.values()) s.close("orchestrator shutting down");
+    this.wss.close();
+  }
+
+  // ── Routing queries ──
+
+  online(): NodeSession[] {
+    return [...this.sessions.values()].filter((s) => !s.closed);
+  }
+
+  /** Any connected (even busy/unverified) node advertising this model? */
+  hasModel(model: string): boolean {
+    return this.online().some((s) => !s.quarantined && !!s.model(model));
+  }
+
+  /** Best routable node: fewest active jobs, then fastest measured tok/s, random tiebreak. */
+  pick(model: string, exclude: Set<string>): NodeSession | null {
+    const now = Date.now();
+    const candidates = this.online().filter((s) => !exclude.has(s.id) && s.isRoutable(model, this.cfg.requireVerified, now));
+    if (!candidates.length) return null;
+    candidates.sort(
+      (a, b) =>
+        a.activeJobs / a.maxConcurrency - b.activeJobs / b.maxConcurrency ||
+        (b.tps[model] ?? 0) - (a.tps[model] ?? 0) ||
+        Math.random() - 0.5,
+    );
+    return candidates[0] ?? null;
+  }
+
+  /** Wait (event-driven, with a slow safety poll) until a node can take the job. */
+  async waitForNode(model: string, exclude: Set<string>, timeoutMs: number, signal: AbortSignal): Promise<NodeSession | null> {
+    const immediate = this.pick(model, exclude);
+    if (immediate || timeoutMs <= 0) return immediate;
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = (s: NodeSession | null) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        clearInterval(poll);
+        this.off("change", check);
+        signal.removeEventListener("abort", onAbort);
+        resolve(s);
+      };
+      const check = () => {
+        if (!this.hasModel(model)) return finish(null);
+        const s = this.pick(model, exclude);
+        if (s) finish(s);
+      };
+      const onAbort = () => finish(null);
+      const timer = setTimeout(() => finish(null), timeoutMs);
+      const poll = setInterval(check, 1_000); // cooldown expiry etc. emit no event
+      this.on("change", check);
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+  }
+
+  /** Aggregated model catalog across live, non-quarantined nodes. */
+  listModels() {
+    const byId = new Map<string, { id: string; nodes: number; available: number; created: number }>();
+    for (const s of this.online()) {
+      if (s.quarantined) continue;
+      for (const m of s.models) {
+        const e = byId.get(m.id) ?? { id: m.id, nodes: 0, available: 0, created: Math.floor(Date.now() / 1000) };
+        e.nodes++;
+        if (s.isRoutable(m.id, this.cfg.requireVerified)) e.available++;
+        byId.set(m.id, e);
+      }
+    }
+    return [...byId.values()].sort((a, b) => a.id.localeCompare(b.id));
+  }
+
+  // ── Health accounting ──
+
+  async recordFailure(s: NodeSession, reason: string, requestId: string) {
+    s.consecutiveFailures++;
+    await this.store.addNodeEvent(s.id, "job_failed", { reason, requestId, strikes: s.consecutiveFailures });
+    if (s.consecutiveFailures >= this.cfg.failureStrikes) {
+      s.cooldownUntil = Date.now() + this.cfg.cooldownMs;
+      s.consecutiveFailures = 0;
+      log.warn("node entering cooldown", { nodeId: s.id, reason, cooldownMs: this.cfg.cooldownMs });
+      await this.store.addNodeEvent(s.id, "cooldown", { reason, untilMs: s.cooldownUntil });
+    }
+    this.emit("change");
+  }
+
+  recordSuccess(s: NodeSession) {
+    s.consecutiveFailures = 0;
+  }
+
+  async quarantine(s: NodeSession, reason: string) {
+    if (s.quarantined) return;
+    s.quarantined = true;
+    log.error("node quarantined", { nodeId: s.id, reason });
+    await this.store.setNodeQuarantine(s.id, true, reason);
+    await this.store.addNodeEvent(s.id, "quarantined", { reason });
+    this.emit("change");
+  }
+
+  async unquarantine(nodeId: string) {
+    await this.store.setNodeQuarantine(nodeId, false, null);
+    await this.store.setNodeVerified(nodeId, false);
+    await this.store.addNodeEvent(nodeId, "unquarantined");
+    const s = this.sessions.get(nodeId);
+    if (s) {
+      s.quarantined = false;
+      s.verified = false;
+      s.nextBenchAt = 0; // must re-verify before taking traffic
+    }
+    this.emit("change");
+  }
+
+  // ── Connection lifecycle ──
+
+  private onConnection(ws: WebSocket) {
+    let session: NodeSession | null = null;
+    let helloPending = true;
+    const helloTimer = setTimeout(() => {
+      if (helloPending) ws.close(4001, "hello timeout");
+    }, HELLO_TIMEOUT_MS);
+
+    ws.on("message", (raw) => {
+      const frame = parseFrame(AgentFrame, raw.toString());
+      if (!frame) {
+        log.warn("dropping invalid frame", { nodeId: session?.id });
+        return;
+      }
+      if (session) session.lastFrameAt = Date.now();
+
+      if (frame.type === "hello") {
+        if (!helloPending) return;
+        helloPending = false;
+        clearTimeout(helloTimer);
+        this.onHello(ws, frame)
+          .then((s) => {
+            session = s;
+          })
+          .catch((err) => {
+            log.error("hello handling failed", { err: String(err) });
+            ws.close(1011, "internal error");
+          });
+        return;
+      }
+      if (!session) return; // frames before auth completes are ignored
+
+      switch (frame.type) {
+        case "status": {
+          session.availability = frame.availability;
+          if (JSON.stringify(frame.models) !== JSON.stringify(session.models)) {
+            session.models = frame.models;
+            session.nextBenchAt = 0; // new models => re-verify
+            void this.store.updateNodeModels(session.id, frame.models);
+            log.info("node models changed", { nodeId: session.id, models: frame.models.map((m) => m.id) });
+          }
+          const last = this.lastTouch.get(session.id) ?? 0;
+          if (Date.now() - last > TOUCH_DB_EVERY_MS) {
+            this.lastTouch.set(session.id, Date.now());
+            void this.store.touchNode(session.id);
+          }
+          this.emit("change");
+          break;
+        }
+        case "chunk":
+          session.onChunk(frame.requestId, frame.content);
+          break;
+        case "done":
+          session.onDone(frame.requestId, frame.finishReason, frame.usage);
+          this.emit("change");
+          break;
+        case "job_error":
+          session.onJobError(frame.requestId, frame.message, frame.retryable);
+          this.emit("change");
+          break;
+      }
+    });
+
+    ws.on("pong", () => {
+      if (session) session.lastFrameAt = Date.now();
+    });
+
+    ws.on("close", () => {
+      clearTimeout(helloTimer);
+      if (session) void this.onSessionClosed(session, "socket closed");
+    });
+    ws.on("error", (err) => log.warn("node socket error", { nodeId: session?.id, err: String(err) }));
+  }
+
+  private async authenticate(hello: HelloFrame): Promise<{ nodeId: string; secret: string | null } | { reject: string; fatal: boolean }> {
+    const joinOk = (t: string | null | undefined) => !!this.cfg.joinToken && safeEqual(t, this.cfg.joinToken);
+    if ("nodeId" in hello.auth) {
+      const node = await this.store.getNode(hello.auth.nodeId);
+      if (node && safeEqual(sha256(hello.auth.nodeSecret), node.secretHash)) return { nodeId: node.id, secret: null };
+      if (node) await this.store.addNodeEvent(node.id, "auth_failed");
+      // Bad/unknown credentials: a valid join token enrolls a *new* node (never takes over an old id).
+      if (!joinOk(hello.joinToken)) return { reject: "invalid node credentials", fatal: true };
+    } else if (!joinOk(hello.auth.joinToken)) {
+      return { reject: this.cfg.joinToken ? "invalid join token" : "enrollment disabled (P2P_JOIN_TOKEN not set)", fatal: true };
+    }
+    const nodeId = newId("node", 8);
+    const secret = newSecret();
+    await this.store.createNode({ id: nodeId, secretHash: sha256(secret), name: hello.name });
+    await this.store.addNodeEvent(nodeId, "enrolled", { hardware: hello.hardware.chip ?? hello.hardware.cpuModel });
+    return { nodeId, secret };
+  }
+
+  private async onHello(ws: WebSocket, hello: HelloFrame): Promise<NodeSession | null> {
+    const reject = (reason: string, fatal: boolean) => {
+      ws.send(JSON.stringify({ type: "rejected", reason, fatal }));
+      ws.close(4003, reason.slice(0, 120));
+      log.warn("node rejected", { reason });
+      return null;
+    };
+    if (hello.protocolVersion !== PROTOCOL_VERSION) {
+      return reject(`protocol version ${hello.protocolVersion} unsupported (need ${PROTOCOL_VERSION})`, true);
+    }
+    const auth = await this.authenticate(hello);
+    if ("reject" in auth) return reject(auth.reject, auth.fatal);
+    if (ws.readyState !== ws.OPEN) return null;
+
+    const existing = this.sessions.get(auth.nodeId);
+    if (existing) {
+      log.info("node reconnected; replacing old session", { nodeId: auth.nodeId });
+      this.sessions.delete(auth.nodeId); // so the old socket's close handler is a no-op
+      existing.close("replaced by new connection");
+      await this.store.addNodeEvent(auth.nodeId, "replaced");
+    }
+
+    await this.store.recordNodeConnect(auth.nodeId, {
+      name: hello.name,
+      agentVersion: hello.agentVersion,
+      hardware: hello.hardware,
+      models: hello.models,
+    });
+    const record = await this.store.getNode(auth.nodeId);
+    const s = new NodeSession(auth.nodeId, ws, hello.name, hello.hardware, hello.models, hello.maxConcurrency, hello.availability);
+    s.verified = record?.verified ?? false;
+    s.quarantined = record?.quarantined ?? false;
+    s.tps = record?.tps ?? {};
+    // Always re-verify on (re)connect: cheap, and the machine may have changed.
+    s.nextBenchAt = 0;
+    this.sessions.set(s.id, s);
+    s.send({ type: "welcome", nodeId: s.id, nodeSecret: auth.secret, heartbeatIntervalMs: this.cfg.heartbeatIntervalMs });
+    await this.store.addNodeEvent(s.id, "connected", { models: hello.models.map((m) => m.id), agentVersion: hello.agentVersion });
+    log.info("node connected", {
+      nodeId: s.id,
+      name: s.name,
+      chip: hello.hardware.chip ?? hello.hardware.cpuModel,
+      memGB: Math.round(hello.hardware.totalMemBytes / 1024 ** 3),
+      models: hello.models.map((m) => m.id),
+      verified: s.verified,
+      quarantined: s.quarantined,
+      enrolled: !!auth.secret,
+    });
+    this.emit("change");
+    this.emit("connected", s);
+    return s;
+  }
+
+  private async onSessionClosed(s: NodeSession, reason: string) {
+    s.close(reason);
+    if (this.sessions.get(s.id) !== s) return; // already replaced by a newer session
+    this.sessions.delete(s.id);
+    log.info("node disconnected", { nodeId: s.id, reason });
+    await this.store.setNodeOnline(s.id, false);
+    await this.store.addNodeEvent(s.id, "disconnected", { reason });
+    this.emit("change");
+  }
+
+  private sweep() {
+    const now = Date.now();
+    for (const s of this.sessions.values()) {
+      if (now - s.lastFrameAt > this.cfg.nodeStaleMs) {
+        log.warn("node heartbeat lost", { nodeId: s.id, silentMs: now - s.lastFrameAt });
+        void this.onSessionClosed(s, "heartbeat timeout");
+      }
+    }
+  }
+
+  private pingAll() {
+    for (const s of this.sessions.values()) {
+      try {
+        s.ws.ping();
+      } catch {
+        /* sweep() will reap it */
+      }
+    }
+  }
+}
