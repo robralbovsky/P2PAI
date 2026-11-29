@@ -43,13 +43,13 @@ function start(name: string, cwd: string, args: string[], env: Record<string, st
   return p;
 }
 
-function startAgent(name: string, extra: string[] = []) {
+function startAgent(name: string, extra: string[] = [], joinToken = JOIN) {
   const port = new URL(base).port;
   return start(name, path.join(root, "host-agent"), [
     "src/index.ts",
     "--backend", "mock",
     "--orchestrator", `ws://127.0.0.1:${port}`,
-    "--join-token", JOIN,
+    "--join-token", joinToken,
     "--name", name,
     "--identity-file", path.join(tmp, `${name}.json`),
     ...extra,
@@ -72,6 +72,10 @@ async function waitFor<T>(what: string, fn: () => Promise<T | null | undefined |
 }
 
 const admin = (p: string) => fetch(`${base}${p}`, { headers: { Authorization: `Bearer ${ADMIN}` } }).then((r) => r.json() as Promise<any>);
+const adminPost = (p: string, body: unknown) =>
+  fetch(`${base}${p}`, { method: "POST", headers: { Authorization: `Bearer ${ADMIN}`, "Content-Type": "application/json" }, body: JSON.stringify(body) }).then(
+    (r) => r.json() as Promise<any>,
+  );
 const chat = (body: unknown, key: string | null = API_KEY) =>
   fetch(`${base}/v1/chat/completions`, {
     method: "POST",
@@ -104,7 +108,7 @@ describe("p2pai end-to-end", () => {
       P2P_DB_PATH: path.join(tmp, "test.sqlite"),
       P2P_DEV_API_KEY: API_KEY,
       P2P_ADMIN_TOKEN: ADMIN,
-      P2P_JOIN_TOKEN: JOIN,
+      P2P_DEV_JOIN_TOKEN: JOIN,
       P2P_FIRST_TOKEN_TIMEOUT_MS: "10000",
       P2P_STALL_TIMEOUT_MS: "5000",
       P2P_QUEUE_TIMEOUT_MS: "5000",
@@ -145,6 +149,12 @@ describe("p2pai end-to-end", () => {
     const res = await chat({ model: "nope:1b", messages: [{ role: "user", content: "hi" }] });
     assert.equal(res.status, 404);
     assert.equal(((await res.json()) as any).error.code, "model_not_found");
+    // Failed requests are still logged: one usage row with no node.
+    const [last] = (await admin("/admin/requests?limit=1")).requests;
+    assert.equal(last.status, "failed");
+    const { ledger } = await admin(`/admin/requests/${last.id}`);
+    assert.equal(ledger.length, 1);
+    assert.deepEqual([ledger[0].nodeId, ledger[0].status, ledger[0].costMicrocents], [null, "failed", 0]);
   });
 
   it("400s unsupported features", async () => {
@@ -176,6 +186,9 @@ describe("p2pai end-to-end", () => {
     assert.equal(ledger.length, 1);
     assert.equal(ledger[0].partial, false);
     assert.equal(ledger[0].credited.completionTokens, 6);
+    assert.equal(ledger[0].buyerUserId, "local-dev", "dev key is owned by the dev user");
+    assert.ok(ledger[0].costMicrocents > 0 && ledger[0].payoutMicrocents > 0);
+    assert.ok(ledger[0].payoutMicrocents < ledger[0].costMicrocents, "host share < buyer price");
   });
 
   it("returns a non-streaming chat.completion with usage", async () => {
@@ -229,5 +242,35 @@ describe("p2pai end-to-end", () => {
     assert.equal(nodes.find((n: any) => n.name === "node-a").online, false);
     const ledger = await admin("/admin/ledger");
     assert.ok(ledger.totals.completionTokens > 0);
+  });
+
+  it("enrolls a node with a user-scoped join token and attributes usage to host and buyer", async () => {
+    const jt = await adminPost("/admin/join-tokens", { userId: "host-carol", label: "carol mac" });
+    assert.ok(jt.token.startsWith("jt-p2p-"));
+    const key = await adminPost("/admin/keys", { userId: "buyer-dave", label: "dave app" });
+    assert.ok(key.key.startsWith("sk-p2p-"));
+
+    startAgent("node-c", ["--mock-tps", "400"], jt.token);
+    const nodeC = await verifiedNode("node-c");
+    assert.equal(nodeC.userId, "host-carol");
+
+    const res = await chat({ model: "mock-echo", messages: [{ role: "user", content: "who pays" }] }, key.key);
+    const body: any = await res.json();
+    assert.equal(body.choices[0].message.content, "Echo: who pays");
+    const { ledger } = await admin(`/admin/requests/${body.id}`);
+    const { nodes } = await admin("/admin/nodes");
+    const owner = nodes.find((n: any) => n.id === ledger[0].nodeId).userId;
+    assert.equal(ledger[0].buyerUserId, "buyer-dave");
+    assert.equal(ledger[0].hostUserId, owner);
+    const [reqRow] = (await admin("/admin/requests?limit=1")).requests;
+    assert.equal(reqRow.userId, "buyer-dave");
+    assert.equal(reqRow.costMicrocents, ledger[0].costMicrocents);
+  });
+
+  it("rejects enrollment with an unknown join token", async () => {
+    startAgent("node-bad", [], "jt-p2p-not-a-real-token");
+    await waitFor("rejection", async () => logs.get("node-bad")!.includes("rejected this agent"));
+    const { nodes } = await admin("/admin/nodes");
+    assert.ok(!nodes.some((n: any) => n.name === "node-bad"));
   });
 });

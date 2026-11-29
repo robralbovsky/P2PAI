@@ -24,8 +24,16 @@ export const config = {
   port: num("P2P_PORT", 8787),
   host: env("P2P_HOST", "0.0.0.0")!,
   dbPath: path.resolve(orchestratorDir, env("P2P_DB_PATH", "data/p2pai.sqlite")!),
+  /** Supabase Postgres connection (Session pooler URI). Unset = local SQLite. */
+  databaseUrl: env("DATABASE_URL"),
+  /** require (encrypted, default) | verify (also check CA, see DATABASE_CA_CERT) | disable (local PG). */
+  databaseSsl: (env("DATABASE_SSL", "require") as "require" | "verify" | "disable"),
+  databaseCaCert: env("DATABASE_CA_CERT"),
+  /** Owner of the seeded dev key/token. SQLite: defaults to "local-dev". Postgres: must be a real auth user id. */
+  devUserId: env("P2P_DEV_USER_ID"),
   devApiKey: env("P2P_DEV_API_KEY"),
-  joinToken: env("P2P_JOIN_TOKEN"),
+  /** Seeded as a join token owned by devUserId (P2P_JOIN_TOKEN accepted for Phase 1 .env files). */
+  devJoinToken: env("P2P_DEV_JOIN_TOKEN") ?? env("P2P_JOIN_TOKEN"),
   adminToken: env("P2P_ADMIN_TOKEN"),
   requireVerified: bool("P2P_REQUIRE_VERIFIED", true),
   maxAttempts: num("P2P_MAX_ATTEMPTS", 3),

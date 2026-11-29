@@ -12,7 +12,8 @@ import {
 import type { Config } from "../config";
 import type { Store } from "../db/store";
 import { log } from "../log";
-import { newId, newSecret, safeEqual, sha256 } from "../util/ids";
+import { hashSecret, verifySecret } from "@p2pai/shared/keys";
+import { newId, newSecret } from "../util/ids";
 import { NodeSession } from "./session";
 
 const HELLO_TIMEOUT_MS = 10_000;
@@ -226,22 +227,30 @@ export class Registry extends EventEmitter {
     ws.on("error", (err) => log.warn("node socket error", { nodeId: session?.id, err: String(err) }));
   }
 
-  private async authenticate(hello: HelloFrame): Promise<{ nodeId: string; secret: string | null } | { reject: string; fatal: boolean }> {
-    const joinOk = (t: string | null | undefined) => !!this.cfg.joinToken && safeEqual(t, this.cfg.joinToken);
+  /**
+   * Known node → node id + secret. New machine → a user-scoped join token (created on the Host
+   * Dashboard); the new node is owned by that token's user, so every token it earns is attributable.
+   */
+  private async authenticate(
+    hello: HelloFrame,
+  ): Promise<{ nodeId: string; userId: string | null; secret: string | null } | { reject: string; fatal: boolean }> {
     if ("nodeId" in hello.auth) {
       const node = await this.store.getNode(hello.auth.nodeId);
-      if (node && safeEqual(sha256(hello.auth.nodeSecret), node.secretHash)) return { nodeId: node.id, secret: null };
+      if (node && verifySecret(hello.auth.nodeSecret, node.secretHash)) return { nodeId: node.id, userId: node.userId, secret: null };
       if (node) await this.store.addNodeEvent(node.id, "auth_failed");
       // Bad/unknown credentials: a valid join token enrolls a *new* node (never takes over an old id).
-      if (!joinOk(hello.joinToken)) return { reject: "invalid node credentials", fatal: true };
-    } else if (!joinOk(hello.auth.joinToken)) {
-      return { reject: this.cfg.joinToken ? "invalid join token" : "enrollment disabled (P2P_JOIN_TOKEN not set)", fatal: true };
+      if (!hello.joinToken) return { reject: "invalid node credentials (pass --join-token to re-enroll)", fatal: true };
     }
+    const raw = "joinToken" in hello.auth ? hello.auth.joinToken : hello.joinToken!;
+    const token = await this.store.findActiveJoinTokenByHash(hashSecret(raw));
+    if (!token) return { reject: "invalid, revoked or expired join token (generate a new one on the Host Dashboard)", fatal: true };
+
     const nodeId = newId("node", 8);
     const secret = newSecret();
-    await this.store.createNode({ id: nodeId, secretHash: sha256(secret), name: hello.name });
-    await this.store.addNodeEvent(nodeId, "enrolled", { hardware: hello.hardware.chip ?? hello.hardware.cpuModel });
-    return { nodeId, secret };
+    await this.store.createNode({ id: nodeId, userId: token.userId, secretHash: hashSecret(secret), name: hello.name });
+    await this.store.markJoinTokenUsed(token.id);
+    await this.store.addNodeEvent(nodeId, "enrolled", { hardware: hello.hardware.chip ?? hello.hardware.cpuModel, joinTokenId: token.id });
+    return { nodeId, userId: token.userId, secret };
   }
 
   private async onHello(ws: WebSocket, hello: HelloFrame): Promise<NodeSession | null> {
@@ -274,6 +283,7 @@ export class Registry extends EventEmitter {
     });
     const record = await this.store.getNode(auth.nodeId);
     const s = new NodeSession(auth.nodeId, ws, hello.name, hello.hardware, hello.models, hello.maxConcurrency, hello.availability);
+    s.userId = auth.userId;
     s.verified = record?.verified ?? false;
     s.quarantined = record?.quarantined ?? false;
     s.tps = record?.tps ?? {};
@@ -285,6 +295,7 @@ export class Registry extends EventEmitter {
     log.info("node connected", {
       nodeId: s.id,
       name: s.name,
+      userId: s.userId,
       chip: hello.hardware.chip ?? hello.hardware.cpuModel,
       memGB: Math.round(hello.hardware.totalMemBytes / 1024 ** 3),
       models: hello.models.map((m) => m.id),

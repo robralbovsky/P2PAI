@@ -1,6 +1,7 @@
-// Persistence boundary. Business logic only talks to this interface, so the SQLite
-// implementation can be swapped for Supabase Postgres (Phase 2) without other changes.
-// All methods are async even though SQLite is sync, to match a network-backed store.
+// Persistence boundary. Business logic only talks to this interface.
+//   SqliteStore   — local dev + tests (zero deps, zero network)
+//   PostgresStore — Supabase Postgres, selected automatically when DATABASE_URL is set
+// Both must pass the same contract tests (test/store-contract.ts).
 import type { HardwareInfo, ModelInfo, Usage } from "@p2pai/shared";
 
 export type NodeEventType =
@@ -18,6 +19,8 @@ export type NodeEventType =
 
 export interface NodeRecord {
   id: string;
+  /** Owner (Supabase auth user id). null only for legacy pre-Phase-2 nodes. */
+  userId: string | null;
   secretHash: string;
   name: string | null;
   createdAt: string;
@@ -36,8 +39,20 @@ export interface NodeRecord {
 
 export interface ApiKeyRecord {
   id: string;
+  userId: string;
   label: string;
+  prefix: string;
   createdAt: string;
+  revoked: boolean;
+}
+
+export interface JoinTokenRecord {
+  id: string;
+  userId: string;
+  label: string;
+  prefix: string;
+  createdAt: string;
+  expiresAt: string | null;
   revoked: boolean;
 }
 
@@ -46,37 +61,54 @@ export type RequestStatus = "running" | "completed" | "failed" | "aborted" | "cl
 export interface RequestRecord {
   id: string;
   apiKeyId: string | null;
+  userId: string | null;
   model: string;
   stream: boolean;
   status: RequestStatus;
   attempts: number;
   promptTokens: number;
   completionTokens: number;
+  costMicrocents: number;
   error: string | null;
   createdAt: string;
   finishedAt: string | null;
 }
 
-export interface LedgerEntryInput {
+/** completed = node finished; failed = node errored/died/timed out; cancelled = buyer disconnected. */
+export type UsageStatus = "completed" | "failed" | "cancelled";
+
+export interface UsageEntryInput {
   requestId: string;
-  nodeId: string;
-  model: string;
   kind: "inference" | "benchmark";
-  /** true if the node failed before finishing (credited for delivered tokens only). */
+  status: UsageStatus;
+  model: string;
+  /** null when the request failed before any node was assigned. */
+  nodeId: string | null;
+  hostUserId: string | null;
+  apiKeyId: string | null;
+  buyerUserId: string | null;
+  /** true if the node failed after delivering tokens (credited for delivered tokens only). */
   partial: boolean;
   reported: Usage | null;
   credited: Usage;
+  costMicrocents: number;
+  payoutMicrocents: number;
   durationMs: number;
   tps: number | null;
+  error: string | null;
 }
+
+export type UsageEntry = UsageEntryInput & { createdAt: string };
 
 export interface LedgerSummaryRow {
   nodeId: string;
   nodeName: string | null;
+  hostUserId: string | null;
   jobs: number;
   partialJobs: number;
   promptTokens: number;
   completionTokens: number;
+  payoutMicrocents: number;
   benchmarkJobs: number;
   lastEntryAt: string | null;
 }
@@ -92,13 +124,13 @@ export interface BenchmarkInput {
 }
 
 export interface Store {
+  readonly kind: "sqlite" | "postgres";
   init(): Promise<void>;
   close(): Promise<void>;
 
   // Nodes
   getNode(id: string): Promise<NodeRecord | null>;
-  createNode(n: { id: string; secretHash: string; name: string | null }): Promise<void>;
-  rotateNodeSecret(id: string, secretHash: string): Promise<void>;
+  createNode(n: { id: string; userId: string | null; secretHash: string; name: string | null }): Promise<void>;
   recordNodeConnect(id: string, n: { name: string | null; agentVersion: string; hardware: HardwareInfo; models: ModelInfo[] }): Promise<void>;
   updateNodeModels(id: string, models: ModelInfo[]): Promise<void>;
   touchNode(id: string): Promise<void>;
@@ -112,17 +144,25 @@ export interface Store {
   listNodeEvents(nodeId: string, limit: number): Promise<Array<{ type: string; detail: unknown; createdAt: string }>>;
   addBenchmark(b: BenchmarkInput): Promise<void>;
 
-  // Buyer API keys
+  // Host join tokens (user-scoped; created from the Host Dashboard)
+  createJoinToken(t: { id: string; userId: string; hash: string; prefix: string; label: string; expiresAt: string | null }): Promise<void>;
+  /** Active = not revoked and not expired. */
+  findActiveJoinTokenByHash(hash: string): Promise<JoinTokenRecord | null>;
+  markJoinTokenUsed(id: string): Promise<void>;
+  joinTokenExists(hash: string): Promise<boolean>;
+
+  // Buyer API keys (user-scoped; created from the Buyer Dashboard)
+  createApiKey(k: { id: string; userId: string; hash: string; prefix: string; label: string }): Promise<void>;
   findApiKeyByHash(hash: string): Promise<ApiKeyRecord | null>;
-  createApiKey(k: { id: string; hash: string; label: string }): Promise<void>;
+  touchApiKey(id: string): Promise<void>;
   apiKeyExists(hash: string): Promise<boolean>;
 
-  // Requests & ledger
-  createRequest(r: { id: string; apiKeyId: string | null; model: string; stream: boolean }): Promise<void>;
-  finishRequest(id: string, r: { status: RequestStatus; attempts: number; usage: Usage; error: string | null }): Promise<void>;
+  // Requests & usage ledger
+  createRequest(r: { id: string; apiKeyId: string | null; userId: string | null; model: string; stream: boolean }): Promise<void>;
+  finishRequest(id: string, r: { status: RequestStatus; attempts: number; usage: Usage; costMicrocents: number; error: string | null }): Promise<void>;
   abortRunningRequests(): Promise<number>;
   listRequests(limit: number): Promise<RequestRecord[]>;
-  addLedgerEntry(e: LedgerEntryInput): Promise<void>;
-  listLedgerEntries(requestId: string): Promise<Array<LedgerEntryInput & { createdAt: string }>>;
+  addUsageEntry(e: UsageEntryInput): Promise<void>;
+  listUsageEntries(requestId: string): Promise<UsageEntry[]>;
   ledgerSummary(): Promise<LedgerSummaryRow[]>;
 }

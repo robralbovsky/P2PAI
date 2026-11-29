@@ -1,19 +1,20 @@
-// SQLite Store using Node's built-in `node:sqlite` (no native deps, $0).
-// Schema is Postgres-compatible in spirit (TEXT ids, ISO timestamps, JSON in TEXT)
-// so the Phase 2 Supabase migration is mechanical.
+// SQLite Store using Node's built-in `node:sqlite` (no native deps, $0). Used for local dev and
+// tests. Mirrors supabase/migrations/001_init.sql (minus auth/RLS, which are Postgres-only).
 import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type {
   ApiKeyRecord,
   BenchmarkInput,
-  LedgerEntryInput,
+  JoinTokenRecord,
   LedgerSummaryRow,
   NodeEventType,
   NodeRecord,
   RequestRecord,
   RequestStatus,
   Store,
+  UsageEntry,
+  UsageEntryInput,
 } from "./store";
 import type { HardwareInfo, ModelInfo, Usage } from "@p2pai/shared";
 
@@ -28,10 +29,12 @@ const parse = <T>(v: unknown, fallback: T): T => {
     return fallback;
   }
 };
+const str = (v: unknown) => (v == null ? null : String(v));
 
-const SCHEMA = `
+const TABLES = `
 CREATE TABLE IF NOT EXISTS nodes (
   id TEXT PRIMARY KEY,
+  user_id TEXT,
   secret_hash TEXT NOT NULL,
   name TEXT,
   created_at TEXT NOT NULL,
@@ -53,7 +56,6 @@ CREATE TABLE IF NOT EXISTS node_events (
   detail_json TEXT,
   created_at TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS node_events_node ON node_events(node_id, id);
 CREATE TABLE IF NOT EXISTS benchmarks (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   node_id TEXT NOT NULL,
@@ -65,47 +67,84 @@ CREATE TABLE IF NOT EXISTS benchmarks (
   ceiling_tps REAL,
   created_at TEXT NOT NULL
 );
-CREATE TABLE IF NOT EXISTS api_keys (
+CREATE TABLE IF NOT EXISTS join_tokens (
   id TEXT PRIMARY KEY,
-  key_hash TEXT NOT NULL UNIQUE,
+  user_id TEXT NOT NULL,
+  token_hash TEXT NOT NULL UNIQUE,
+  token_prefix TEXT NOT NULL,
   label TEXT NOT NULL,
   created_at TEXT NOT NULL,
-  revoked INTEGER NOT NULL DEFAULT 0
+  expires_at TEXT,
+  revoked_at TEXT,
+  last_used_at TEXT,
+  use_count INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS api_keys (
+  id TEXT PRIMARY KEY,
+  user_id TEXT,
+  key_hash TEXT NOT NULL UNIQUE,
+  key_prefix TEXT,
+  label TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  revoked_at TEXT,
+  last_used_at TEXT
 );
 CREATE TABLE IF NOT EXISTS requests (
   id TEXT PRIMARY KEY,
   api_key_id TEXT,
+  user_id TEXT,
   model TEXT NOT NULL,
   stream INTEGER NOT NULL,
   status TEXT NOT NULL,
   attempts INTEGER NOT NULL DEFAULT 0,
   prompt_tokens INTEGER NOT NULL DEFAULT 0,
   completion_tokens INTEGER NOT NULL DEFAULT 0,
+  cost_microcents INTEGER NOT NULL DEFAULT 0,
   error TEXT,
   created_at TEXT NOT NULL,
   finished_at TEXT
 );
-CREATE INDEX IF NOT EXISTS requests_created ON requests(created_at);
-CREATE TABLE IF NOT EXISTS ledger_entries (
+CREATE TABLE IF NOT EXISTS usage_ledger (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   request_id TEXT NOT NULL,
-  node_id TEXT NOT NULL,
-  model TEXT NOT NULL,
   kind TEXT NOT NULL,
+  status TEXT NOT NULL,
+  model TEXT NOT NULL,
+  node_id TEXT,
+  host_user_id TEXT,
+  api_key_id TEXT,
+  buyer_user_id TEXT,
   partial INTEGER NOT NULL,
   reported_prompt_tokens INTEGER,
   reported_completion_tokens INTEGER,
-  credited_prompt_tokens INTEGER NOT NULL,
-  credited_completion_tokens INTEGER NOT NULL,
+  prompt_tokens INTEGER NOT NULL,
+  completion_tokens INTEGER NOT NULL,
+  cost_microcents INTEGER NOT NULL,
+  payout_microcents INTEGER NOT NULL,
   duration_ms INTEGER NOT NULL,
   tps REAL,
+  error TEXT,
   created_at TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS ledger_node ON ledger_entries(node_id, created_at);
-CREATE INDEX IF NOT EXISTS ledger_request ON ledger_entries(request_id);
+`;
+
+/** Columns added in Phase 2 — applied to dev databases created by Phase 1. */
+const PHASE2_COLUMNS: Record<string, Record<string, string>> = {
+  nodes: { user_id: "TEXT" },
+  api_keys: { user_id: "TEXT", key_prefix: "TEXT", revoked_at: "TEXT", last_used_at: "TEXT" },
+  requests: { user_id: "TEXT", cost_microcents: "INTEGER NOT NULL DEFAULT 0" },
+};
+
+const INDEXES = `
+CREATE INDEX IF NOT EXISTS nodes_user ON nodes(user_id);
+CREATE INDEX IF NOT EXISTS node_events_node ON node_events(node_id, id);
+CREATE INDEX IF NOT EXISTS requests_created ON requests(created_at);
+CREATE INDEX IF NOT EXISTS usage_request ON usage_ledger(request_id);
+CREATE INDEX IF NOT EXISTS usage_node ON usage_ledger(node_id, created_at);
 `;
 
 export class SqliteStore implements Store {
+  readonly kind = "sqlite" as const;
   private db!: DatabaseSync;
   constructor(private readonly file: string) {}
 
@@ -113,7 +152,14 @@ export class SqliteStore implements Store {
     if (this.file !== ":memory:") mkdirSync(path.dirname(this.file), { recursive: true });
     this.db = new DatabaseSync(this.file);
     this.db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;");
-    this.db.exec(SCHEMA);
+    this.db.exec(TABLES);
+    for (const [table, cols] of Object.entries(PHASE2_COLUMNS)) {
+      const have = new Set(this.all(`PRAGMA table_info(${table})`).map((r) => String(r.name)));
+      for (const [col, type] of Object.entries(cols)) {
+        if (!have.has(col)) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${type}`);
+      }
+    }
+    this.db.exec(INDEXES);
   }
 
   async close() {
@@ -133,18 +179,19 @@ export class SqliteStore implements Store {
   private toNode(r: Row): NodeRecord {
     return {
       id: String(r.id),
+      userId: str(r.user_id),
       secretHash: String(r.secret_hash),
-      name: (r.name as string) ?? null,
+      name: str(r.name),
       createdAt: String(r.created_at),
-      lastSeenAt: (r.last_seen_at as string) ?? null,
+      lastSeenAt: str(r.last_seen_at),
       online: r.online === 1,
-      agentVersion: (r.agent_version as string) ?? null,
+      agentVersion: str(r.agent_version),
       hardware: parse<HardwareInfo | null>(r.hardware_json, null),
       models: parse<ModelInfo[]>(r.models_json, []),
       verified: r.verified === 1,
-      verifiedAt: (r.verified_at as string) ?? null,
+      verifiedAt: str(r.verified_at),
       quarantined: r.quarantined === 1,
-      quarantineReason: (r.quarantine_reason as string) ?? null,
+      quarantineReason: str(r.quarantine_reason),
       tps: parse<Record<string, number>>(r.tps_json, {}),
     };
   }
@@ -154,16 +201,13 @@ export class SqliteStore implements Store {
     const r = this.get("SELECT * FROM nodes WHERE id = ?", id);
     return r ? this.toNode(r) : null;
   }
-  async createNode(n: { id: string; secretHash: string; name: string | null }) {
-    this.run("INSERT INTO nodes (id, secret_hash, name, created_at) VALUES (?, ?, ?, ?)", n.id, n.secretHash, n.name, now());
-  }
-  async rotateNodeSecret(id: string, secretHash: string) {
-    this.run("UPDATE nodes SET secret_hash = ? WHERE id = ?", secretHash, id);
+  async createNode(n: { id: string; userId: string | null; secretHash: string; name: string | null }) {
+    this.run("INSERT INTO nodes (id, user_id, secret_hash, name, created_at) VALUES (?, ?, ?, ?, ?)", n.id, n.userId, n.secretHash, n.name, now());
   }
   async recordNodeConnect(id: string, n: { name: string | null; agentVersion: string; hardware: HardwareInfo; models: ModelInfo[] }) {
-    // A changed hardware claim invalidates prior verification.
+    // A changed hardware claim invalidates prior verification and throughput history.
     const prev = await this.getNode(id);
-    const hwChanged = prev?.hardware && json(prev.hardware) !== json(n.hardware);
+    const hwChanged = prev?.hardware ? json(prev.hardware) !== json(n.hardware) : false;
     this.run(
       `UPDATE nodes SET name = COALESCE(?, name), agent_version = ?, hardware_json = ?, models_json = ?,
          online = 1, last_seen_at = ?, verified = CASE WHEN ? THEN 0 ELSE verified END,
@@ -218,89 +262,134 @@ export class SqliteStore implements Store {
     );
   }
 
-  // ── API keys ──
-  async findApiKeyByHash(hash: string): Promise<ApiKeyRecord | null> {
-    const r = this.get("SELECT id, label, created_at, revoked FROM api_keys WHERE key_hash = ?", hash);
-    return r ? { id: String(r.id), label: String(r.label), createdAt: String(r.created_at), revoked: r.revoked === 1 } : null;
+  // ── Join tokens ──
+  async createJoinToken(t: { id: string; userId: string; hash: string; prefix: string; label: string; expiresAt: string | null }) {
+    this.run(
+      "INSERT INTO join_tokens (id, user_id, token_hash, token_prefix, label, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      t.id, t.userId, t.hash, t.prefix, t.label, now(), t.expiresAt,
+    );
   }
-  async createApiKey(k: { id: string; hash: string; label: string }) {
-    this.run("INSERT INTO api_keys (id, key_hash, label, created_at) VALUES (?, ?, ?, ?)", k.id, k.hash, k.label, now());
+  async findActiveJoinTokenByHash(hash: string): Promise<JoinTokenRecord | null> {
+    const r = this.get(
+      "SELECT * FROM join_tokens WHERE token_hash = ? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)",
+      hash, now(),
+    );
+    return r
+      ? { id: String(r.id), userId: String(r.user_id), label: String(r.label), prefix: String(r.token_prefix), createdAt: String(r.created_at), expiresAt: str(r.expires_at), revoked: false }
+      : null;
+  }
+  async markJoinTokenUsed(id: string) {
+    this.run("UPDATE join_tokens SET use_count = use_count + 1, last_used_at = ? WHERE id = ?", now(), id);
+  }
+  async joinTokenExists(hash: string) {
+    return !!this.get("SELECT 1 FROM join_tokens WHERE token_hash = ?", hash);
+  }
+
+  // ── API keys ──
+  async createApiKey(k: { id: string; userId: string; hash: string; prefix: string; label: string }) {
+    this.run("INSERT INTO api_keys (id, user_id, key_hash, key_prefix, label, created_at) VALUES (?, ?, ?, ?, ?, ?)", k.id, k.userId, k.hash, k.prefix, k.label, now());
+  }
+  async findApiKeyByHash(hash: string): Promise<ApiKeyRecord | null> {
+    const r = this.get("SELECT * FROM api_keys WHERE key_hash = ?", hash);
+    if (!r || r.user_id == null) return null; // Phase 1 keys without an owner are not usable
+    return { id: String(r.id), userId: String(r.user_id), label: String(r.label), prefix: String(r.key_prefix ?? ""), createdAt: String(r.created_at), revoked: r.revoked_at != null };
+  }
+  async touchApiKey(id: string) {
+    this.run("UPDATE api_keys SET last_used_at = ? WHERE id = ?", now(), id);
   }
   async apiKeyExists(hash: string) {
     return !!this.get("SELECT 1 FROM api_keys WHERE key_hash = ?", hash);
   }
 
-  // ── Requests & ledger ──
-  async createRequest(r: { id: string; apiKeyId: string | null; model: string; stream: boolean }) {
-    this.run("INSERT INTO requests (id, api_key_id, model, stream, status, created_at) VALUES (?, ?, ?, ?, 'running', ?)", r.id, r.apiKeyId, r.model, r.stream ? 1 : 0, now());
-  }
-  async finishRequest(id: string, r: { status: RequestStatus; attempts: number; usage: Usage; error: string | null }) {
+  // ── Requests & usage ──
+  async createRequest(r: { id: string; apiKeyId: string | null; userId: string | null; model: string; stream: boolean }) {
     this.run(
-      "UPDATE requests SET status = ?, attempts = ?, prompt_tokens = ?, completion_tokens = ?, error = ?, finished_at = ? WHERE id = ?",
-      r.status, r.attempts, r.usage.promptTokens, r.usage.completionTokens, r.error, now(), id,
+      "INSERT INTO requests (id, api_key_id, user_id, model, stream, status, created_at) VALUES (?, ?, ?, ?, ?, 'running', ?)",
+      r.id, r.apiKeyId, r.userId, r.model, r.stream ? 1 : 0, now(),
+    );
+  }
+  async finishRequest(id: string, r: { status: RequestStatus; attempts: number; usage: Usage; costMicrocents: number; error: string | null }) {
+    this.run(
+      "UPDATE requests SET status = ?, attempts = ?, prompt_tokens = ?, completion_tokens = ?, cost_microcents = ?, error = ?, finished_at = ? WHERE id = ?",
+      r.status, r.attempts, r.usage.promptTokens, r.usage.completionTokens, r.costMicrocents, r.error, now(), id,
     );
   }
   async abortRunningRequests() {
     return Number(this.run("UPDATE requests SET status = 'aborted', error = 'orchestrator restarted', finished_at = ? WHERE status = 'running'", now()).changes);
   }
   async listRequests(limit: number): Promise<RequestRecord[]> {
-    return this.all("SELECT * FROM requests ORDER BY created_at DESC LIMIT ?", limit).map((r) => ({
+    return this.all("SELECT * FROM requests ORDER BY created_at DESC, rowid DESC LIMIT ?", limit).map((r) => ({
       id: String(r.id),
-      apiKeyId: (r.api_key_id as string) ?? null,
+      apiKeyId: str(r.api_key_id),
+      userId: str(r.user_id),
       model: String(r.model),
       stream: r.stream === 1,
       status: r.status as RequestStatus,
       attempts: Number(r.attempts),
       promptTokens: Number(r.prompt_tokens),
       completionTokens: Number(r.completion_tokens),
-      error: (r.error as string) ?? null,
+      costMicrocents: Number(r.cost_microcents),
+      error: str(r.error),
       createdAt: String(r.created_at),
-      finishedAt: (r.finished_at as string) ?? null,
+      finishedAt: str(r.finished_at),
     }));
   }
-  async addLedgerEntry(e: LedgerEntryInput) {
+  async addUsageEntry(e: UsageEntryInput) {
     this.run(
-      `INSERT INTO ledger_entries (request_id, node_id, model, kind, partial, reported_prompt_tokens, reported_completion_tokens,
-         credited_prompt_tokens, credited_completion_tokens, duration_ms, tps, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      e.requestId, e.nodeId, e.model, e.kind, e.partial ? 1 : 0, e.reported?.promptTokens ?? null, e.reported?.completionTokens ?? null,
-      e.credited.promptTokens, e.credited.completionTokens, Math.round(e.durationMs), e.tps, now(),
+      `INSERT INTO usage_ledger (request_id, kind, status, model, node_id, host_user_id, api_key_id, buyer_user_id, partial,
+         reported_prompt_tokens, reported_completion_tokens, prompt_tokens, completion_tokens,
+         cost_microcents, payout_microcents, duration_ms, tps, error, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      e.requestId, e.kind, e.status, e.model, e.nodeId, e.hostUserId, e.apiKeyId, e.buyerUserId, e.partial ? 1 : 0,
+      e.reported?.promptTokens ?? null, e.reported?.completionTokens ?? null, e.credited.promptTokens, e.credited.completionTokens,
+      e.costMicrocents, e.payoutMicrocents, Math.round(e.durationMs), e.tps, e.error, now(),
     );
   }
-  async listLedgerEntries(requestId: string) {
-    return this.all("SELECT * FROM ledger_entries WHERE request_id = ? ORDER BY id", requestId).map((r) => ({
+  async listUsageEntries(requestId: string): Promise<UsageEntry[]> {
+    return this.all("SELECT * FROM usage_ledger WHERE request_id = ? ORDER BY id", requestId).map((r) => ({
       requestId: String(r.request_id),
-      nodeId: String(r.node_id),
+      kind: r.kind as UsageEntry["kind"],
+      status: r.status as UsageEntry["status"],
       model: String(r.model),
-      kind: r.kind as "inference" | "benchmark",
+      nodeId: str(r.node_id),
+      hostUserId: str(r.host_user_id),
+      apiKeyId: str(r.api_key_id),
+      buyerUserId: str(r.buyer_user_id),
       partial: r.partial === 1,
       reported: r.reported_completion_tokens == null ? null : { promptTokens: Number(r.reported_prompt_tokens), completionTokens: Number(r.reported_completion_tokens) },
-      credited: { promptTokens: Number(r.credited_prompt_tokens), completionTokens: Number(r.credited_completion_tokens) },
+      credited: { promptTokens: Number(r.prompt_tokens), completionTokens: Number(r.completion_tokens) },
+      costMicrocents: Number(r.cost_microcents),
+      payoutMicrocents: Number(r.payout_microcents),
       durationMs: Number(r.duration_ms),
       tps: r.tps == null ? null : Number(r.tps),
+      error: str(r.error),
       createdAt: String(r.created_at),
     }));
   }
   async ledgerSummary(): Promise<LedgerSummaryRow[]> {
     return this.all(
-      `SELECT l.node_id, n.name,
+      `SELECT l.node_id, n.name, n.user_id,
          SUM(CASE WHEN l.kind = 'inference' THEN 1 ELSE 0 END) AS jobs,
          SUM(CASE WHEN l.kind = 'inference' AND l.partial = 1 THEN 1 ELSE 0 END) AS partial_jobs,
-         SUM(CASE WHEN l.kind = 'inference' THEN l.credited_prompt_tokens ELSE 0 END) AS prompt_tokens,
-         SUM(CASE WHEN l.kind = 'inference' THEN l.credited_completion_tokens ELSE 0 END) AS completion_tokens,
+         SUM(CASE WHEN l.kind = 'inference' THEN l.prompt_tokens ELSE 0 END) AS prompt_tokens,
+         SUM(CASE WHEN l.kind = 'inference' THEN l.completion_tokens ELSE 0 END) AS completion_tokens,
+         SUM(l.payout_microcents) AS payout,
          SUM(CASE WHEN l.kind = 'benchmark' THEN 1 ELSE 0 END) AS bench_jobs,
          MAX(l.created_at) AS last_at
-       FROM ledger_entries l LEFT JOIN nodes n ON n.id = l.node_id
-       GROUP BY l.node_id ORDER BY completion_tokens DESC`,
+       FROM usage_ledger l LEFT JOIN nodes n ON n.id = l.node_id
+       WHERE l.node_id IS NOT NULL
+       GROUP BY l.node_id, n.name, n.user_id ORDER BY completion_tokens DESC`,
     ).map((r) => ({
       nodeId: String(r.node_id),
-      nodeName: (r.name as string) ?? null,
+      nodeName: str(r.name),
+      hostUserId: str(r.user_id),
       jobs: Number(r.jobs),
       partialJobs: Number(r.partial_jobs),
       promptTokens: Number(r.prompt_tokens),
       completionTokens: Number(r.completion_tokens),
+      payoutMicrocents: Number(r.payout),
       benchmarkJobs: Number(r.bench_jobs),
-      lastEntryAt: (r.last_at as string) ?? null,
+      lastEntryAt: str(r.last_at),
     }));
   }
 }

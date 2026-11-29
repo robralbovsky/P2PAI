@@ -1,0 +1,171 @@
+// One contract, two implementations: SqliteStore (dev/tests) and PostgresStore (Supabase).
+// PostgresStore runs against real Postgres (PGlite) with supabase/migrations/001_init.sql applied.
+import { after, before, describe, it } from "node:test";
+import assert from "node:assert/strict";
+import type { HardwareInfo, ModelInfo } from "@p2pai/shared";
+import { PostgresStore } from "../src/db/postgres";
+import { SqliteStore } from "../src/db/sqlite";
+import type { Store, UsageEntryInput } from "../src/db/store";
+import { createUsers, startPglite } from "./pglite";
+
+const U1 = "11111111-1111-4111-8111-111111111111";
+const U2 = "22222222-2222-4222-8222-222222222222";
+
+const hw = (chip: string): HardwareInfo => ({
+  platform: "darwin", arch: "arm64", cpuModel: chip, chip, cpuCores: 8, gpuCores: 7, totalMemBytes: 8 * 1024 ** 3, gpus: [],
+});
+const models: ModelInfo[] = [{ id: "llama3.2:3b", backend: "ollama", sizeBytes: 2e9, quantization: "Q4_K_M", moe: false }];
+
+const usage = (over: Partial<UsageEntryInput>): UsageEntryInput => ({
+  requestId: "req-1", kind: "inference", status: "completed", model: "llama3.2:3b", nodeId: "node-a", hostUserId: U1,
+  apiKeyId: "key-1", buyerUserId: U2, partial: false, reported: { promptTokens: 10, completionTokens: 20 },
+  credited: { promptTokens: 10, completionTokens: 20 }, costMicrocents: 140, payoutMicrocents: 112, durationMs: 900, tps: 25.5, error: null,
+  ...over,
+});
+
+function contract(name: string, setup: () => Promise<{ store: Store; teardown: () => Promise<void> }>) {
+  describe(`Store contract: ${name}`, () => {
+    let store: Store;
+    let teardown: () => Promise<void>;
+    before(async () => {
+      ({ store, teardown } = await setup());
+      await store.init();
+    });
+    after(async () => {
+      await store.close();
+      await teardown();
+    });
+
+    it("creates and reads nodes with owner, hardware and models", async () => {
+      await store.createNode({ id: "node-a", userId: U1, secretHash: "a".repeat(64), name: "air" });
+      await store.recordNodeConnect("node-a", { name: "air", agentVersion: "0.2.0", hardware: hw("Apple M1"), models });
+      const n = await store.getNode("node-a");
+      assert.equal(n?.userId, U1);
+      assert.equal(n?.online, true);
+      assert.equal(n?.hardware?.chip, "Apple M1");
+      assert.deepEqual(n?.models, models);
+      assert.equal(typeof n?.createdAt, "string");
+      assert.equal(await store.getNode("missing"), null);
+    });
+
+    it("tracks verification, tps EMA, and resets both when the hardware claim changes", async () => {
+      await store.setNodeVerified("node-a", true);
+      await store.setNodeTps("node-a", "llama3.2:3b", 10);
+      await store.setNodeTps("node-a", "llama3.2:3b", 20);
+      let n = await store.getNode("node-a");
+      assert.equal(n?.verified, true);
+      assert.ok(Math.abs(n!.tps["llama3.2:3b"]! - 13) < 1e-9, "EMA 0.7*10 + 0.3*20");
+      await store.recordNodeConnect("node-a", { name: null, agentVersion: "0.2.0", hardware: hw("Apple M1"), models });
+      assert.equal((await store.getNode("node-a"))?.verified, true, "same hardware keeps verification");
+      await store.recordNodeConnect("node-a", { name: null, agentVersion: "0.2.0", hardware: hw("Apple M4 Max"), models });
+      n = await store.getNode("node-a");
+      assert.equal(n?.verified, false);
+      assert.deepEqual(n?.tps, {});
+      assert.equal(n?.name, "air", "null name keeps the old one");
+    });
+
+    it("quarantines, lists and marks nodes offline", async () => {
+      await store.setNodeQuarantine("node-a", true, "too fast");
+      assert.equal((await store.getNode("node-a"))?.quarantineReason, "too fast");
+      await store.setNodeQuarantine("node-a", false, null);
+      await store.createNode({ id: "node-b", userId: U2, secretHash: "b".repeat(64), name: null });
+      assert.deepEqual((await store.listNodes()).map((n) => n.id).sort(), ["node-a", "node-b"]);
+      assert.equal(await store.markAllNodesOffline(), 1);
+      assert.equal((await store.getNode("node-a"))?.online, false);
+    });
+
+    it("records node events and benchmarks", async () => {
+      await store.addNodeEvent("node-a", "connected", { models: ["x"] });
+      await store.addNodeEvent("node-a", "bench_passed");
+      const ev = await store.listNodeEvents("node-a", 10);
+      assert.deepEqual(ev.map((e) => e.type), ["bench_passed", "connected"]);
+      assert.deepEqual(ev[1]?.detail, { models: ["x"] });
+      await store.addBenchmark({ nodeId: "node-a", model: "llama3.2:3b", passed: true, reason: null, tps: 20, ttftMs: 300, ceilingTps: 34 });
+    });
+
+    it("finds only active (unexpired) join tokens by hash", async () => {
+      await store.createJoinToken({ id: "jt-1", userId: U1, hash: "h1", prefix: "jt-p2p-abcde", label: "mac", expiresAt: null });
+      await store.createJoinToken({ id: "jt-2", userId: U1, hash: "h2", prefix: "jt-p2p-fghij", label: "old", expiresAt: "2000-01-01T00:00:00.000Z" });
+      const t = await store.findActiveJoinTokenByHash("h1");
+      assert.equal(t?.userId, U1);
+      assert.equal(t?.label, "mac");
+      assert.equal(await store.findActiveJoinTokenByHash("h2"), null, "expired");
+      assert.equal(await store.findActiveJoinTokenByHash("nope"), null);
+      await store.markJoinTokenUsed("jt-1");
+      assert.equal(await store.joinTokenExists("h2"), true);
+    });
+
+    it("stores API keys by hash with their owner", async () => {
+      await store.createApiKey({ id: "key-1", userId: U2, hash: "kh1", prefix: "sk-p2p-xyz12", label: "app" });
+      const k = await store.findApiKeyByHash("kh1");
+      assert.deepEqual({ id: k?.id, userId: k?.userId, prefix: k?.prefix, revoked: k?.revoked }, { id: "key-1", userId: U2, prefix: "sk-p2p-xyz12", revoked: false });
+      await store.touchApiKey("key-1");
+      assert.equal(await store.findApiKeyByHash("other"), null);
+      assert.equal(await store.apiKeyExists("kh1"), true);
+    });
+
+    it("records requests with cost and aborts stale running ones", async () => {
+      await store.createRequest({ id: "req-1", apiKeyId: "key-1", userId: U2, model: "llama3.2:3b", stream: true });
+      await store.finishRequest("req-1", { status: "completed", attempts: 2, usage: { promptTokens: 10, completionTokens: 30 }, costMicrocents: 200, error: null });
+      await store.createRequest({ id: "req-2", apiKeyId: "key-1", userId: U2, model: "llama3.2:3b", stream: false });
+      assert.equal(await store.abortRunningRequests(), 1);
+      const reqs = await store.listRequests(10);
+      const r1 = reqs.find((r) => r.id === "req-1")!;
+      assert.deepEqual(
+        { status: r1.status, attempts: r1.attempts, p: r1.promptTokens, c: r1.completionTokens, cost: r1.costMicrocents, user: r1.userId, stream: r1.stream },
+        { status: "completed", attempts: 2, p: 10, c: 30, cost: 200, user: U2, stream: true },
+      );
+      assert.equal(reqs.find((r) => r.id === "req-2")?.status, "aborted");
+    });
+
+    it("writes usage rows and aggregates payouts per node", async () => {
+      await store.addUsageEntry(usage({ status: "failed", partial: true, reported: null, credited: { promptTokens: 10, completionTokens: 5 }, costMicrocents: 50, payoutMicrocents: 40, error: "disconnect" }));
+      await store.addUsageEntry(usage({ nodeId: "node-b", hostUserId: U2 }));
+      await store.addUsageEntry(usage({ requestId: "bench-1", kind: "benchmark", apiKeyId: null, buyerUserId: null, costMicrocents: 0, payoutMicrocents: 0 }));
+      await store.addUsageEntry(usage({ requestId: "req-3", status: "failed", nodeId: null, hostUserId: null, credited: { promptTokens: 0, completionTokens: 0 }, costMicrocents: 0, payoutMicrocents: 0, reported: null, error: "no capacity" }));
+
+      const rows = await store.listUsageEntries("req-1");
+      assert.equal(rows.length, 2);
+      assert.deepEqual(
+        { s: rows[0]!.status, partial: rows[0]!.partial, reported: rows[0]!.reported, c: rows[0]!.credited.completionTokens, err: rows[0]!.error },
+        { s: "failed", partial: true, reported: null, c: 5, err: "disconnect" },
+      );
+      assert.deepEqual(rows[1]!.reported, { promptTokens: 10, completionTokens: 20 });
+      assert.equal(rows[1]!.tps, 25.5);
+      assert.equal((await store.listUsageEntries("req-3"))[0]?.nodeId, null);
+
+      const summary = await store.ledgerSummary();
+      assert.equal(summary.length, 2, "rows without a node are excluded");
+      const a = summary.find((s) => s.nodeId === "node-a")!;
+      assert.deepEqual(
+        { jobs: a.jobs, partial: a.partialJobs, p: a.promptTokens, c: a.completionTokens, payout: a.payoutMicrocents, bench: a.benchmarkJobs, host: a.hostUserId },
+        { jobs: 1, partial: 1, p: 10, c: 5, payout: 40, bench: 1, host: U1 },
+      );
+      for (const v of Object.values(a)) assert.notEqual(typeof v, "bigint");
+    });
+  });
+}
+
+contract("SqliteStore", async () => ({ store: new SqliteStore(":memory:"), teardown: async () => {} }));
+
+contract("PostgresStore (PGlite + 001_init.sql)", async () => {
+  const { db, client } = await startPglite();
+  await createUsers(db, [U1, U2]);
+  return { store: new PostgresStore(client), teardown: async () => {} };
+});
+
+describe("PostgresStore.init", () => {
+  it("fails with an actionable message when the migration has not been applied", async () => {
+    const { PGlite } = await import("@electric-sql/pglite");
+    const raw = new PGlite();
+    const store = new PostgresStore({
+      query: async (t, p) => {
+        const r = await raw.query<Record<string, unknown>>(t, p as unknown[]);
+        return { rows: r.rows, rowCount: r.affectedRows ?? 0 };
+      },
+      end: () => raw.close(),
+    });
+    await assert.rejects(store.init(), /001_init\.sql/);
+    await store.close();
+  });
+});

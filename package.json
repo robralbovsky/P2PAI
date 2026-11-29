@@ -2,8 +2,15 @@
   "name": "p2pai",
   "private": true,
   "type": "module",
-  "engines": { "node": ">=22.13" },
-  "workspaces": ["shared", "orchestrator", "host-agent", "web"],
+  "engines": {
+    "node": ">=22.13"
+  },
+  "workspaces": [
+    "shared",
+    "orchestrator",
+    "host-agent",
+    "web"
+  ],
   "scripts": {
     "setup": "node scripts/setup.mjs",
     "env:get": "node scripts/env-get.mjs",
@@ -11,6 +18,7 @@
     "agent": "npm run start -w host-agent --",
     "web": "npm run dev -w web",
     "typecheck": "npm run typecheck -w shared -w orchestrator -w host-agent",
-    "test": "npm test -w orchestrator"
+    "test": "npm test -w orchestrator",
+    "build": "npm run build --workspaces --if-present"
   }
 }

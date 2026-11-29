@@ -5,11 +5,19 @@ Peer-to-peer LLM inference marketplace. Idle Apple Silicon Macs run open-weight 
 streaming + usage, `/v1/models`). Architecture, rules and roadmap: see [CLAUDE.md](CLAUDE.md).
 
 ```
-orchestrator/   OpenAI API + host registry + routing + failover + verification + SQLite ledger
-host-agent/     CLI for hosts: hardware detect, idle gating, outbound WebSocket, local inference
-web/            Next.js + Tailwind dashboards (Phase 1 placeholders)
-shared/         Wire protocol (zod schemas) used by orchestrator and agent
+orchestrator/         OpenAI API, host registry, routing, failover, verification, usage ledger
+                      (SQLite locally, Supabase Postgres when DATABASE_URL is set)
+host-agent/           CLI for hosts: hardware detect, idle gating, outbound WebSocket, local inference
+web/                  Next.js + Tailwind + Supabase Auth: landing, Host and Buyer dashboards
+shared/               Wire protocol, key hashing, pricing (shared by all of the above)
+supabase/migrations/  Postgres schema + Row Level Security (001_init.sql)
 ```
+
+There are two ways to run it:
+
+- **Local mode** (the quick start below): SQLite, dev secrets from `.env`, no accounts. Takes about 2 minutes.
+- **Supabase mode** ([Phase 2 setup](#phase-2-supabase-accounts-postgres-ledger-dashboards)): real user accounts,
+  per-user join tokens and API keys, a Postgres ledger, and the web dashboards. Everything stays on free tiers.
 
 ## Quick start: run the network and connect your Mac as Node #1
 
@@ -104,8 +112,106 @@ The SQLite file is at `orchestrator/data/p2pai.sqlite`. You can open it with `sq
 ### 7. (Optional) Dashboard
 
 ```bash
-npm run web          # http://localhost:3000 — shows live hosts/models from the orchestrator
+npm run web          # http://localhost:3000 — landing page shows live hosts and models
 ```
+
+The Host and API dashboards need accounts. See [Phase 2 setup](#phase-2-supabase-accounts-postgres-ledger-dashboards).
+
+---
+
+## Phase 2: Supabase (accounts, Postgres ledger, dashboards)
+
+Everything here uses the **Supabase Free** plan and runs the web app locally (Vercel Hobby comes in Phase 3).
+The orchestrator switches to Postgres automatically as soon as `DATABASE_URL` is set.
+
+### 1. Create the project and apply the schema
+
+1. Go to https://supabase.com/dashboard, click **New project** (Free plan), and save the database password.
+2. Open **SQL Editor → New query**. Paste the entire contents of
+   [`supabase/migrations/001_init.sql`](supabase/migrations/001_init.sql) and click **Run**. It should report "Success. No rows returned".
+   This creates `profiles`, `nodes`, `join_tokens`, `api_keys`, `requests`, `usage_ledger` (plus
+   `node_events`, `benchmarks` and the `host_node_stats` view) with Row Level Security enabled.
+3. Under **Authentication → Sign In / Providers → Email**: leave Email enabled and **turn off "Confirm email"**.
+   Supabase's built-in mailer only delivers to your project's team members. If you want confirmation emails,
+   configure custom SMTP first.
+4. Under **Authentication → URL Configuration**: set **Site URL** to `http://localhost:3000` and add
+   `http://localhost:3000/auth/confirm` to **Redirect URLs**.
+
+### 2. Root `.env` (orchestrator)
+
+In Supabase, click **Connect** (top bar), choose **Session pooler**, and copy the URI. Add it to the root `.env`:
+
+```bash
+DATABASE_URL=postgresql://postgres.YOUR-PROJECT-REF:YOUR-DB-PASSWORD@aws-0-REGION.pooler.supabase.com:5432/postgres
+DATABASE_SSL=require
+```
+
+Use the Session pooler (port 5432), not the "Direct connection". The direct host is IPv6-only on the free plan.
+
+### 3. `web/.env.local` (dashboard)
+
+```bash
+cp web/.env.example web/.env.local
+```
+
+Fill in the values. Both are public and safe in the browser:
+
+| Variable | Where to find it |
+|---|---|
+| `NEXT_PUBLIC_SUPABASE_URL` | Project Settings → Data API → Project URL |
+| `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` | Project Settings → API Keys → Publishable key. Older projects show an "anon" key; set `NEXT_PUBLIC_SUPABASE_ANON_KEY` instead. |
+| `NEXT_PUBLIC_ORCHESTRATOR_URL` | `http://localhost:8787`, or `http://<this-PC's-LAN-IP>:8787` so commands copied from the dashboard work on other machines |
+
+Never put the `service_role` / secret key in the web app. It isn't needed: the dashboards run entirely under the signed-in user's RLS policies.
+
+### 4. Run it
+
+```bash
+npm run orchestrator     # logs: store ready {"kind":"postgres"}
+npm run web              # http://localhost:3000
+```
+
+1. Open http://localhost:3000, click **Sign in → Create an account**, and sign up.
+2. **Host** dashboard: click **Generate join token** and copy the setup command it shows. Run that command on your Mac.
+   The machine shows up in the table within seconds, as *online · verifying* and then *online · verified*.
+   - **Your Phase 1 Mac:** the command passes the new token with `--join-token`, which overrides the old
+     `P2P_JOIN_TOKEN` in the Mac's `.env`. The Mac enrolls as a new node owned by your account. You can delete
+     `P2P_JOIN_TOKEN` from the Mac's `.env` afterwards.
+3. **API** dashboard: click **Create API key**, copy the key, and run the curl playground snippet:
+
+   ```bash
+   export P2P_API_KEY=sk-p2p-...     # the key you just created
+   ```
+
+   The request appears under **Recent requests** with its token counts and cost. The tokens served and the
+   earnings show up on the Host dashboard.
+
+### How keys, tokens and money work
+
+- **Join tokens** (`jt-p2p-…`) and **API keys** (`sk-p2p-…`) are 256-bit random values. They are generated server-side and shown **once**;
+  only their SHA-256 hash is stored. Join tokens expire after 30 days and can be revoked. Expiry or revocation only blocks
+  *new* enrollments, because each enrolled machine authenticates with its own node secret.
+- Every node belongs to the user whose join token enrolled it, and every request belongs to the owner of the API key used.
+- `usage_ledger` gets one row per node attempt: prompt and completion tokens, model, node, `cost_microcents` (buyer)
+  and `payout_microcents` (host). Requests that fail before reaching any node also get a row, with no node.
+  Money is stored as integer micro-cents (1 USD = 100,000,000).
+- Price tiers are in [`shared/src/pricing.ts`](shared/src/pricing.ts). Small models (≤ 5 GB of weights) cost $0.02 / $0.06 per 1M
+  input/output tokens. Hosts earn 80%. The buyer pays for the prompt once; if a request fails over, both hosts are paid for their own work.
+- **RLS:** users can read only their own nodes, tokens, keys, requests and ledger rows. Secret hashes and the
+  other party's user id are never readable. Only the orchestrator, using the database owner role, writes the ledger.
+  These rules are covered by tests (`orchestrator/test/rls.test.ts`).
+
+### Free-tier notes
+
+Supabase pauses free projects after about a week with no activity. Restore it from the dashboard. A running
+orchestrator keeps it active. The 500 MB database limit means about 2–3M ledger rows; daily roll-ups are planned
+for Phase 3.
+
+### Local mode still works
+
+Remove or comment out `DATABASE_URL` to go back to SQLite. On boot, the dev key and dev join token from `.env` are seeded
+as belonging to the user `local-dev`. For headless setups, `POST /admin/join-tokens` and `POST /admin/keys` with
+`{"userId": "...", "label": "..."}` (admin token required) mint secrets for any user id.
 
 ---
 
@@ -172,20 +278,25 @@ npm run agent -- --allow-battery         # MacBooks pause on battery by default
 
 ```bash
 npm run typecheck
-npm test     # unit tests, plus e2e with a real orchestrator and mock agents (streaming, usage, ledger, auth, mid-stream crash failover)
+npm test        # 50 tests: e2e (real orchestrator + mock agents), store contract on SQLite AND Postgres,
+                # RLS policies, key hashing, pricing, anti-spoofing math
+npm run build   # all workspaces (tsc + next build)
 ```
 
-## What's implemented in Phase 1
+Postgres tests use [PGlite](https://pglite.dev), which is real Postgres compiled to WASM and runs in-process. They apply
+`supabase/migrations/001_init.sql` exactly as written, so you don't need a Supabase project or Docker to run them.
+
+## What's implemented (Phases 1–2)
 
 | Area | Behaviour |
 |---|---|
 | API | `/v1/models` and `/v1/chat/completions` (stream and non-stream). OpenAI error envelope. `stream_options.include_usage`. Usage is also attached to the final chunk. SSE keepalives during cold model loads. CORS. |
-| Auth | Buyer API keys stored as SHA-256 hashes. Hosts enroll with a join token, then authenticate with their node ID and secret. |
+| Auth | Supabase email/password accounts. Buyer API keys and host join tokens belong to a user and are stored as SHA-256 hashes. Hosts enroll once with a join token, then authenticate with their node ID and secret. |
 | Routing | Picks the node with the fewest active jobs, then the highest measured tok/s. Waits for capacity up to `P2P_QUEUE_TIMEOUT_MS`. |
 | Failover | First-token and stall timeouts. If a node disconnects or errors, the request moves to another node and continues from the text already delivered (up to 3 attempts). If the client disconnects, the job is cancelled on the node. |
 | Health | WebSocket pings, 10 s heartbeats, 35 s dead-node detection. Repeated failures put a node in cooldown, which ends automatically. Agents reconnect with backoff and jitter. On boot, the orchestrator cleans up state left by the previous run. |
 | Verification | Nonce-echo benchmark. tok/s is measured by the orchestrator, not reported by the host. Bandwidth-ceiling spoof detection, which quarantines the node. Re-verification every 6 h and whenever the node's model list changes. |
-| Ledger | One entry per node per attempt. The usage counts that hosts report are capped by what the orchestrator can bound, and both the reported and credited counts are stored. |
+| Ledger | `usage_ledger`: one row per node attempt, with buyer cost and host payout in micro-cents. The usage counts that hosts report are capped by what the orchestrator can bound, and both the reported and credited counts are stored. SQLite or Postgres. |
 | Host agent | Detects chip, RAM and GPU. Reads macOS idle time and battery state, and Windows idle time. Backends: Ollama, any OpenAI-compatible server (MLX, LM Studio, llama.cpp) and mock. Graceful drain on Ctrl+C. |
 
 Not yet supported, and rejected with a clear 400 error: tool calling, image inputs, `n > 1` and JSON mode.

@@ -4,15 +4,27 @@ import { z } from "zod";
 import type { Config } from "../config";
 import type { Store } from "../db/store";
 import type { Registry } from "../nodes/registry";
-import { newId, safeEqual, sha256 } from "../util/ids";
+import { generateApiKey, generateJoinToken } from "@p2pai/shared/keys";
+import { newId, safeEqual } from "../util/ids";
 import { HttpError, bearer, readJson, sendJson } from "./http-util";
 
-export async function createApiKey(store: Store, label: string) {
-  const key = `sk-p2p-${newId("k", 24).slice(2)}`;
+/** Mint a buyer key for a user. The raw key is returned once and never stored. */
+export async function createApiKey(store: Store, userId: string, label: string) {
+  const k = generateApiKey();
   const id = newId("key", 8);
-  await store.createApiKey({ id, hash: sha256(key), label });
-  return { id, key, label };
+  await store.createApiKey({ id, userId, hash: k.hash, prefix: k.prefix, label });
+  return { id, userId, label, prefix: k.prefix, key: k.raw };
 }
+
+/** Mint a host join token for a user (the Host Dashboard does the same via Supabase). */
+export async function createJoinToken(store: Store, userId: string, label: string, expiresAt: string | null = null) {
+  const t = generateJoinToken();
+  const id = newId("jt", 8);
+  await store.createJoinToken({ id, userId, hash: t.hash, prefix: t.prefix, label, expiresAt });
+  return { id, userId, label, prefix: t.prefix, expiresAt, token: t.raw };
+}
+
+const OwnedBody = z.object({ userId: z.string().min(1).max(100), label: z.string().min(1).max(100).default("admin") });
 
 export class AdminApi {
   constructor(private readonly store: Store, private readonly registry: Registry, private readonly cfg: Config) {}
@@ -35,6 +47,7 @@ export class AdminApi {
           const s = this.registry.sessions.get(n.id);
           return {
             id: n.id,
+            userId: n.userId,
             name: n.name,
             online: !!s && !s.closed,
             verified: s?.verified ?? n.verified,
@@ -87,13 +100,15 @@ export class AdminApi {
       return true;
     }
     if (method === "GET" && parts[1] === "requests" && id) {
-      sendJson(res, 200, { ledger: await this.store.listLedgerEntries(id) });
+      sendJson(res, 200, { ledger: await this.store.listUsageEntries(id) });
       return true;
     }
-    if (method === "POST" && url.pathname === "/admin/keys") {
-      const body = z.object({ label: z.string().min(1).max(100) }).safeParse(await readJson(req, 10_000));
-      if (!body.success) throw new HttpError(400, 'Body must be {"label": string}');
-      sendJson(res, 201, await createApiKey(this.store, body.data.label));
+    if (method === "POST" && (url.pathname === "/admin/keys" || url.pathname === "/admin/join-tokens")) {
+      const body = OwnedBody.safeParse(await readJson(req, 10_000));
+      if (!body.success) throw new HttpError(400, 'Body must be {"userId": string, "label"?: string}');
+      const { userId, label } = body.data;
+      const created = url.pathname === "/admin/keys" ? await createApiKey(this.store, userId, label) : await createJoinToken(this.store, userId, label);
+      sendJson(res, 201, created);
       return true;
     }
     throw new HttpError(404, `No admin route ${method} ${url.pathname}`, "invalid_request_error", "not_found");

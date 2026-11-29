@@ -20,6 +20,8 @@ export interface JobHandlers {
 }
 
 export class NodeSession {
+  /** Owning user (host); set after authentication. */
+  userId: string | null = null;
   lastFrameAt = Date.now();
   verified = false;
   verifying = false;

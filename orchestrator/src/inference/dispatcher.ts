@@ -1,6 +1,6 @@
 // Runs a buyer request to completion across nodes: pick → stream → on failure, exclude the node
 // and continue on another one from the already-delivered text. Writes one ledger entry per attempt.
-import type { FinishReason, InferParams, Usage, WireMessage } from "@p2pai/shared";
+import { type FinishReason, type InferParams, type Usage, type WireMessage, priceAttempt, tierFor } from "@p2pai/shared";
 import type { Config } from "../config";
 import type { Store } from "../db/store";
 import { log } from "../log";
@@ -12,6 +12,8 @@ import { describeOutcome, measuredTps, runAttempt } from "./attempt";
 export interface CompletionRequest {
   requestId: string;
   apiKeyId: string | null;
+  /** Buyer (owner of the API key). */
+  userId: string | null;
   model: string;
   messages: WireMessage[];
   params: InferParams;
@@ -36,6 +38,8 @@ export interface CompletionResult {
   text: string;
   finishReason: FinishReason | null;
   usage: Usage;
+  /** Total charged to the buyer across attempts (micro-cents). */
+  costMicrocents: number;
   attempts: number;
   nodes: string[];
   error: DispatchError | null;
@@ -49,12 +53,41 @@ export class Dispatcher {
     private readonly cfg: Config,
   ) {}
 
+  /** Every request leaves at least one usage_ledger row, even if no node was ever assigned. */
   async run(req: CompletionRequest, sink: CompletionSink, signal: AbortSignal): Promise<CompletionResult> {
+    const started = Date.now();
+    const state = { rows: 0 };
+    const result = await this.runAttempts(req, sink, signal, state);
+    if (state.rows === 0) {
+      await this.store.addUsageEntry({
+        requestId: req.requestId,
+        kind: "inference",
+        status: result.status === "client_closed" ? "cancelled" : result.status === "completed" ? "completed" : "failed",
+        model: req.model,
+        nodeId: null,
+        hostUserId: null,
+        apiKeyId: req.apiKeyId,
+        buyerUserId: req.userId,
+        partial: false,
+        reported: null,
+        credited: { promptTokens: 0, completionTokens: 0 },
+        costMicrocents: 0,
+        payoutMicrocents: 0,
+        durationMs: Date.now() - started,
+        tps: null,
+        error: result.error?.message ?? null,
+      });
+    }
+    return result;
+  }
+
+  private async runAttempts(req: CompletionRequest, sink: CompletionSink, signal: AbortSignal, state: { rows: number }): Promise<CompletionResult> {
     const exclude = new Set<string>();
     const nodes: string[] = [];
     let delivered = "";
     let promptTokens: number | null = null;
     let completionTokens = 0;
+    let costMicrocents = 0;
     let attempts = 0;
     let assigned = false;
     let lastFailure = "no attempt made";
@@ -64,6 +97,7 @@ export class Dispatcher {
       text: delivered,
       finishReason,
       usage: { promptTokens: promptTokens ?? 0, completionTokens },
+      costMicrocents,
       attempts,
       nodes,
       error,
@@ -124,24 +158,37 @@ export class Dispatcher {
         deliveredText: r.text,
         chunkCount: r.chunkCount,
       });
-      // Buyer pays the prompt once (first attempt); hosts are each credited for their own work.
+      // Buyer pays the prompt once (first attempt); each host is paid for its own work.
+      const billPrompt = promptTokens === null;
       promptTokens ??= credited.promptTokens;
       completionTokens += credited.completionTokens;
       const tps = measuredTps(r, credited.completionTokens);
+      const charge = priceAttempt({
+        tier: tierFor(node.model(req.model)?.sizeBytes),
+        promptTokens: credited.promptTokens,
+        completionTokens: credited.completionTokens,
+        billPrompt,
+      });
+      costMicrocents += charge.costMicrocents;
 
-      if (r.chunkCount > 0 || done) {
-        await this.store.addLedgerEntry({
-          requestId: req.requestId,
-          nodeId: node.id,
-          model: req.model,
-          kind: "inference",
-          partial: !done,
-          reported,
-          credited,
-          durationMs: r.endedAt - r.startedAt,
-          tps,
-        });
-      }
+      await this.store.addUsageEntry({
+        requestId: req.requestId,
+        kind: "inference",
+        status: done ? "completed" : o.kind === "aborted" ? "cancelled" : "failed",
+        model: req.model,
+        nodeId: node.id,
+        hostUserId: node.userId,
+        apiKeyId: req.apiKeyId,
+        buyerUserId: req.userId,
+        partial: !done && r.chunkCount > 0,
+        reported,
+        credited,
+        ...charge,
+        durationMs: r.endedAt - r.startedAt,
+        tps,
+        error: done ? null : describeOutcome(o),
+      });
+      state.rows++;
 
       if (done) {
         this.registry.recordSuccess(node);

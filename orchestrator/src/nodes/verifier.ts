@@ -124,16 +124,24 @@ export class Verifier {
     else if (tps !== null && tps < this.minTps) reason = `too slow: ${tps.toFixed(1)} tok/s < ${this.minTps}`;
     const passed = reason === null;
 
-    await this.store.addLedgerEntry({
+    // Benchmarks are logged for transparency but are neither billed nor paid.
+    await this.store.addUsageEntry({
       requestId: frame.requestId,
-      nodeId: s.id,
-      model: model.id,
       kind: "benchmark",
-      partial: o.kind !== "done",
+      status: o.kind === "done" ? "completed" : "failed",
+      model: model.id,
+      nodeId: s.id,
+      hostUserId: s.userId,
+      apiKeyId: null,
+      buyerUserId: null,
+      partial: o.kind !== "done" && r.chunkCount > 0,
       reported,
       credited,
+      costMicrocents: 0,
+      payoutMicrocents: 0,
       durationMs: r.endedAt - r.startedAt,
       tps,
+      error: reason,
     });
     await this.store.addBenchmark({ nodeId: s.id, model: model.id, passed, reason, tps, ttftMs, ceilingTps: ceiling });
 

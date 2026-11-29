@@ -1,38 +1,221 @@
-// Buyer API Key Dashboard — Phase 2 placeholder.
-// Will create/revoke keys and show usage per key via Supabase (see CLAUDE.md §5, Phase 2).
-export default function BuyerDashboard() {
+// Buyer API Key Dashboard: keys, network models, recent requests and spend, curl playground.
+import { formatUsd } from "@p2pai/shared/pricing";
+import { AutoRefresh, CodeBlock, SubmitButton } from "@/components/client";
+import { Badge, Card, Empty, Notice, SectionTitle, Stat, fmtInt, td, th, timeAgo } from "@/components/ui";
+import { ORCHESTRATOR_URL } from "@/lib/env";
+import { getModels } from "@/lib/orchestrator";
+import { requireUser } from "@/lib/supabase/server";
+import { revokeApiKey } from "./actions";
+import { CreateKeyPanel } from "./create-key-panel";
+
+export const dynamic = "force-dynamic";
+export const metadata = { title: "API dashboard · p2pAI" };
+
+interface KeyRow {
+  id: string;
+  key_prefix: string;
+  label: string;
+  created_at: string;
+  revoked_at: string | null;
+  last_used_at: string | null;
+}
+interface RequestRow {
+  id: string;
+  api_key_id: string | null;
+  model: string;
+  status: string;
+  attempts: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  cost_microcents: number;
+  error: string | null;
+  created_at: string;
+}
+
+const statusTone = (s: string) => (s === "completed" ? "green" : s === "running" ? "amber" : s === "client_closed" ? "zinc" : "red");
+
+export default async function BuyerDashboard() {
+  const { supabase } = await requireUser("/buyer");
+  const since = new Date(Date.now() - 30 * 86_400_000).toISOString();
+  const [keysRes, recentRes, monthRes, models] = await Promise.all([
+    supabase.from("api_keys").select("id, key_prefix, label, created_at, revoked_at, last_used_at").order("created_at", { ascending: false }),
+    supabase
+      .from("requests")
+      .select("id, api_key_id, model, status, attempts, prompt_tokens, completion_tokens, cost_microcents, error, created_at")
+      .order("created_at", { ascending: false })
+      .limit(25),
+    // Phase 2: aggregate client-side over the last 30 days (bounded); daily roll-ups come later.
+    supabase.from("requests").select("prompt_tokens, completion_tokens, cost_microcents").gte("created_at", since).limit(5000),
+    getModels(),
+  ]);
+  const error = keysRes.error ?? recentRes.error ?? monthRes.error;
+  const keys = (keysRes.data ?? []) as KeyRow[];
+  const recent = (recentRes.data ?? []) as RequestRow[];
+  const month = (monthRes.data ?? []) as Pick<RequestRow, "prompt_tokens" | "completion_tokens" | "cost_microcents">[];
+  const keyLabel = new Map(keys.map((k) => [k.id, k.label]));
+  const totals = month.reduce(
+    (t, r) => ({ tokens: t.tokens + r.prompt_tokens + r.completion_tokens, cost: t.cost + Number(r.cost_microcents) }),
+    { tokens: 0, cost: 0 },
+  );
+  const activeKeys = keys.filter((k) => !k.revoked_at).length;
+  const sampleModel = models?.find((m) => (m.p2p?.available_hosts ?? 1) > 0)?.id ?? models?.[0]?.id ?? "llama3.2:3b";
+
+  const curl = `curl ${ORCHESTRATOR_URL}/v1/chat/completions \\
+  -H "Authorization: Bearer $P2P_API_KEY" \\
+  -H "Content-Type: application/json" \\
+  -d '{
+    "model": "${sampleModel}",
+    "stream": true,
+    "stream_options": {"include_usage": true},
+    "messages": [{"role": "user", "content": "Explain P2P inference in one sentence."}]
+  }'`;
+  const sdk = `import os
+from openai import OpenAI
+
+client = OpenAI(base_url="${ORCHESTRATOR_URL}/v1", api_key=os.environ["P2P_API_KEY"])
+stream = client.chat.completions.create(
+    model="${sampleModel}",
+    messages=[{"role": "user", "content": "Hello!"}],
+    stream=True,
+)
+for chunk in stream:
+    print(chunk.choices[0].delta.content or "", end="")`;
+
   return (
-    <div className="space-y-8">
+    <div className="space-y-10">
+      <AutoRefresh ms={15_000} />
       <div>
-        <h1 className="text-2xl font-semibold tracking-tight">API keys</h1>
-        <p className="mt-1 text-sm text-zinc-500">Phase 2: create and revoke keys, set spend caps, and see usage per key.</p>
+        <h1 className="text-2xl font-semibold tracking-tight">API dashboard</h1>
+        <p className="mt-1 text-sm text-zinc-500">
+          OpenAI-compatible endpoint: <code className="font-mono text-zinc-300">{ORCHESTRATOR_URL}/v1</code>
+        </p>
       </div>
 
-      <div className="rounded-lg border border-dashed border-zinc-300 p-6 dark:border-zinc-700">
-        <div className="flex items-center justify-between">
-          <div>
-            <div className="font-medium">No keys yet</div>
-            <div className="text-sm text-zinc-500">Keys are shown once at creation and stored only as a SHA-256 hash.</div>
-          </div>
-          <button disabled className="cursor-not-allowed rounded-md bg-zinc-300 px-4 py-2 text-sm font-medium text-zinc-500 dark:bg-zinc-800">
-            Create key
-          </button>
+      {error ? <Notice tone="red">Could not load your data: {error.message}. Has supabase/migrations/001_init.sql been applied?</Notice> : null}
+
+      <div className="grid gap-4 sm:grid-cols-4">
+        <Stat label="Active keys" value={activeKeys} />
+        <Stat label="Requests (30d)" value={fmtInt(month.length)} />
+        <Stat label="Tokens (30d)" value={fmtInt(totals.tokens)} />
+        <Stat label="Spend (30d)" value={formatUsd(totals.cost)} hint="metered, billing in Phase 3" />
+      </div>
+
+      <section>
+        <SectionTitle title="API keys" subtitle="Keys are shown once at creation and stored only as a SHA-256 hash." />
+        <div className="space-y-4">
+          <CreateKeyPanel />
+          <Card className="overflow-x-auto">
+            {keys.length === 0 ? (
+              <Empty>No keys yet.</Empty>
+            ) : (
+              <table className="w-full">
+                <thead className="border-b border-zinc-800">
+                  <tr>
+                    <th className={th}>Name</th>
+                    <th className={th}>Key</th>
+                    <th className={th}>Created</th>
+                    <th className={th}>Last used</th>
+                    <th className={th}>Status</th>
+                    <th className={th} />
+                  </tr>
+                </thead>
+                <tbody>
+                  {keys.map((k) => (
+                    <tr key={k.id} className="border-b border-zinc-800/60 last:border-0">
+                      <td className={td}>{k.label}</td>
+                      <td className={`${td} font-mono text-xs`}>{k.key_prefix}…</td>
+                      <td className={`${td} text-zinc-500`}>{timeAgo(k.created_at)}</td>
+                      <td className={`${td} text-zinc-500`}>{timeAgo(k.last_used_at)}</td>
+                      <td className={td}>{k.revoked_at ? <Badge tone="red">revoked</Badge> : <Badge tone="green">active</Badge>}</td>
+                      <td className={`${td} text-right`}>
+                        {!k.revoked_at ? (
+                          <form action={revokeApiKey}>
+                            <input type="hidden" name="id" value={k.id} />
+                            <SubmitButton variant="danger" pendingText="Revoking…">
+                              Revoke
+                            </SubmitButton>
+                          </form>
+                        ) : null}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </Card>
         </div>
-      </div>
+      </section>
 
-      <div className="grid gap-4 sm:grid-cols-3">
-        {["Requests (30d)", "Tokens (30d)", "Credit balance"].map((label) => (
-          <div key={label} className="rounded-lg border border-dashed border-zinc-300 p-5 dark:border-zinc-700">
-            <div className="text-sm text-zinc-500">{label}</div>
-            <div className="mt-1 text-2xl font-semibold text-zinc-400">—</div>
-          </div>
-        ))}
-      </div>
+      <section className="grid gap-6 lg:grid-cols-3">
+        <div>
+          <SectionTitle title="Models on the network" subtitle="Live from /v1/models" />
+          <Card>
+            {models === null ? (
+              <Empty>Orchestrator unreachable at {ORCHESTRATOR_URL}.</Empty>
+            ) : models.length === 0 ? (
+              <Empty>No hosts connected right now.</Empty>
+            ) : (
+              <ul className="divide-y divide-zinc-800/60">
+                {models.map((m) => (
+                  <li key={m.id} className="flex items-center justify-between gap-3 px-4 py-3">
+                    <span className="font-mono text-sm text-zinc-200">{m.id}</span>
+                    <Badge tone={(m.p2p?.available_hosts ?? 0) > 0 ? "green" : "amber"}>
+                      {m.p2p?.available_hosts ?? 0}/{m.p2p?.hosts ?? 0} hosts
+                    </Badge>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </Card>
+        </div>
+        <div className="space-y-4 lg:col-span-2">
+          <SectionTitle title="Playground" subtitle="Set P2P_API_KEY to one of your keys, then paste." />
+          <CodeBlock code={curl} />
+          <CodeBlock code={sdk} />
+        </div>
+      </section>
 
-      <p className="text-sm text-zinc-500">
-        Until then, operators mint keys with <code className="font-mono">POST /admin/keys</code> or{" "}
-        <code className="font-mono">npm run key:create -w orchestrator</code>.
-      </p>
+      <section>
+        <SectionTitle title="Recent requests" subtitle="Last 25. Tokens are as metered by the orchestrator." />
+        <Card className="overflow-x-auto">
+          {recent.length === 0 ? (
+            <Empty>No requests yet. Try the curl snippet above.</Empty>
+          ) : (
+            <table className="w-full">
+              <thead className="border-b border-zinc-800">
+                <tr>
+                  <th className={th}>When</th>
+                  <th className={th}>Model</th>
+                  <th className={th}>Key</th>
+                  <th className={th}>Status</th>
+                  <th className={`${th} text-right`}>Prompt</th>
+                  <th className={`${th} text-right`}>Completion</th>
+                  <th className={`${th} text-right`}>Cost</th>
+                </tr>
+              </thead>
+              <tbody>
+                {recent.map((r) => (
+                  <tr key={r.id} className="border-b border-zinc-800/60 last:border-0">
+                    <td className={`${td} whitespace-nowrap text-zinc-500`} title={r.id}>
+                      {timeAgo(r.created_at)}
+                    </td>
+                    <td className={`${td} font-mono text-xs`}>{r.model}</td>
+                    <td className={`${td} text-zinc-500`}>{(r.api_key_id && keyLabel.get(r.api_key_id)) ?? "—"}</td>
+                    <td className={td}>
+                      <Badge tone={statusTone(r.status)}>{r.status}</Badge>
+                      {r.attempts > 1 ? <span className="ml-1.5 text-xs text-zinc-500">{r.attempts} hosts</span> : null}
+                      {r.error ? <div className="mt-1 max-w-64 truncate text-xs text-red-400/80" title={r.error}>{r.error}</div> : null}
+                    </td>
+                    <td className={`${td} text-right tabular-nums`}>{fmtInt(r.prompt_tokens)}</td>
+                    <td className={`${td} text-right tabular-nums`}>{fmtInt(r.completion_tokens)}</td>
+                    <td className={`${td} text-right tabular-nums`}>{formatUsd(Number(r.cost_microcents))}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </Card>
+      </section>
     </div>
   );
 }

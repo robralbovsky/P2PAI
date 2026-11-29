@@ -23,8 +23,10 @@ Read it before changing anything; update it when a decision changes.
                     │  ─ router        │◄────── host earnings + buyer key dashboards
                     │  ─ failover      │
                     │  ─ verification  │
-                    │  ─ ledger        │──► Store interface ─► SQLite (Phase 1)
-                    └──────────────────┘                    └► Supabase Postgres (Phase 2+)
+                    │  ─ ledger        │──► Store interface ─► SqliteStore   (no DATABASE_URL)
+                    └──────────────────┘                    └► PostgresStore (DATABASE_URL → Supabase)
+                                                                     ▲ RLS (user's JWT)
+                                   web (Next.js) ── Supabase Auth ───┘
 ```
 
 ### Components
@@ -32,8 +34,9 @@ Read it before changing anything; update it when a decision changes.
 |-----------------|----------------------------------------------------------------------------|
 | `orchestrator/` | HTTP + WebSocket server. OpenAI-compatible API, host registry, routing, failover, verification benchmarks, token ledger. |
 | `host-agent/`   | CLI run by hosts. Detects hardware, connects **outbound** over WebSocket (no open ports, NAT-safe), reports idle status, runs inference against a local backend. |
-| `web/`          | Next.js + Tailwind dashboards (placeholders in Phase 1).                   |
-| `shared/`       | Wire protocol (zod schemas + TS types) shared by orchestrator and agent. One source of truth so the two sides cannot drift. |
+| `web/`          | Next.js 16 + Tailwind 4 + Supabase Auth. Landing, Host dashboard, Buyer dashboard. Reads/writes Supabase directly under RLS; never holds a service key. |
+| `shared/`       | Wire protocol (zod), key/token generation + hashing (`@p2pai/shared/keys`, server-only), pricing (`@p2pai/shared/pricing`). One source of truth for every workspace. |
+| `supabase/migrations/` | Postgres schema + RLS. `001_init.sql` is applied via the Supabase SQL editor; the orchestrator never runs DDL. |
 
 ### Key decisions (and why)
 1. **TypeScript everywhere (Node ≥ 22.13).** One language, one toolchain, shared protocol types.
@@ -41,9 +44,10 @@ Read it before changing anything; update it when a decision changes.
    Runs via `tsx`; can be bundled into a single binary later (Node SEA / `bun build --compile`).
 2. **Outbound WebSockets from hosts.** Home routers/NAT block inbound traffic; hosts dial out, the
    orchestrator never dials in. Same transport works for Windows/Linux GPU hosts later.
-3. **`node:sqlite` (built into Node) for Phase 1.** Zero native deps, zero cost. All DB access goes
-   through the async `Store` interface (`orchestrator/src/db/store.ts`) so a `SupabaseStore` can be
-   dropped in without touching business logic.
+3. **One `Store` interface, two backends.** `SqliteStore` (`node:sqlite`, zero deps) for dev/tests;
+   `PostgresStore` (`pg`, Supabase Session pooler) when `DATABASE_URL` is set (`db/index.ts`). Both must
+   pass the same contract suite (`test/store.test.ts`); the Postgres run uses PGlite (real Postgres in
+   WASM) with the actual migration applied, so no Supabase or Docker is needed for tests.
 4. **Backends are plugins** (`host-agent/src/backends/*`): `ollama`, `openai-compat`
    (mlx_lm.server, LM Studio, llama.cpp server, vLLM), `mock` (tests/CI). Adding CUDA hosts = no
    protocol change.
@@ -60,7 +64,15 @@ Read it before changing anything; update it when a decision changes.
 8. **Failover = continuation.** If a host dies mid-stream, the orchestrator re-dispatches to another
    host with the already-delivered text as an assistant prefill, and keeps streaming to the client on
    the same response id. Each host is credited only for the tokens it produced.
-9. **Self-healing by default.** Agents reconnect with exponential backoff + jitter; heartbeats and
+9. **Ownership everywhere.** Every node belongs to the user whose join token enrolled it; every request
+    to the owner of the API key. Secrets are 256-bit, shown once, stored as SHA-256 (`shared/src/keys.ts`).
+    The web mints them server-side and inserts under the user's RLS session; the orchestrator only
+    looks hashes up. Money is integer micro-cents (`shared/src/pricing.ts`): buyers pay the prompt once,
+    every host is paid `HOST_PAYOUT_SHARE` of its own work.
+10. **RLS is the web app's security boundary.** Table privileges are revoked from `anon`/`authenticated`
+    and only safe columns are granted back (no secret hashes, no counterparty user ids). Aggregates use
+    `security_invoker` views. Covered by `test/rls.test.ts` — extend it with every policy change.
+11. **Self-healing by default.** Agents reconnect with exponential backoff + jitter; heartbeats and
    WS pings detect dead hosts in <35 s; repeated failures put a node in timed cooldown (auto-recovers);
    on boot the orchestrator marks stale state offline/aborted; benchmarks re-run on a schedule and
    when a node's model list changes.
@@ -74,7 +86,8 @@ Read it before changing anything; update it when a decision changes.
 4. First-token timeout (cold model load) and inter-token stall timeout guard every attempt.
 5. On disconnect/error/stall: cancel, exclude that node, retry on another with continuation
    (max `P2P_MAX_ATTEMPTS`). Client disconnect → `cancel` to the node.
-6. Ledger entry per attempt per node; request row updated with final buyer-facing usage.
+6. `usage_ledger` row per attempt (status, credited tokens, cost, payout, buyer + host user ids), plus a
+   node-less row if the request never reached a node; `requests` row updated with buyer-facing totals.
 
 ### Wire protocol (`shared/src/protocol.ts`)
 Agent → orchestrator: `hello`, `status` (heartbeat, every 10 s), `chunk`, `done`, `job_error`.
@@ -83,9 +96,12 @@ Orchestrator → agent: `welcome` (issues node id + secret on first enrollment),
 and logged. Bump `PROTOCOL_VERSION` on breaking changes.
 
 ### Identity
-First connect uses the shared `P2P_JOIN_TOKEN`; the orchestrator issues `nodeId` + `nodeSecret`
-(only the hash is stored). The agent persists them in `~/.p2pai/identity.json` and uses them on
-every reconnect. Phase 2 replaces the join token with per-user enrollment tied to Supabase Auth.
+A host generates a **join token** on the Host Dashboard (per user, 30-day expiry, revocable). On first
+connect the agent sends it; the orchestrator looks up its hash, creates a node owned by that user, and
+issues `nodeId` + `nodeSecret` (only the hash is stored). The agent persists them in
+`~/.p2pai/identity.json` and uses them on every reconnect, so revoking/expiring a join token blocks new
+enrollments but never disconnects existing machines. In SQLite mode, `P2P_JOIN_TOKEN` / `P2P_DEV_API_KEY`
+from `.env` are seeded as secrets of the user `local-dev`.
 
 ---
 
@@ -127,9 +143,12 @@ every reconnect. Phase 2 replaces the join token with per-user enrollment tied t
 | Var | Default | Purpose |
 |---|---|---|
 | `P2P_PORT` / `P2P_HOST` | `8787` / `0.0.0.0` | Orchestrator listen address (8787 avoids clashing with `mlx_lm.server` on 8080) |
+| `DATABASE_URL` | — | Set → Supabase Postgres (Session pooler URI). Unset → SQLite |
+| `DATABASE_SSL` / `DATABASE_CA_CERT` | `require` / — | `require` (encrypted), `verify` (+ CA file), `disable` (local PG) |
 | `P2P_DB_PATH` | `orchestrator/data/p2pai.sqlite` | SQLite file |
-| `P2P_DEV_API_KEY` | — | Seeded as a buyer key on boot (dev convenience) |
-| `P2P_JOIN_TOKEN` | — | Required for new host enrollment |
+| `P2P_DEV_API_KEY` | — | Dev buyer key seeded on boot (owner: `P2P_DEV_USER_ID`) |
+| `P2P_JOIN_TOKEN` / `P2P_DEV_JOIN_TOKEN` | — | Dev join token seeded on boot; the agent also reads `P2P_JOIN_TOKEN` |
+| `P2P_DEV_USER_ID` | `local-dev` (SQLite only) | Owner of seeded dev secrets; on Postgres must be a real auth user id, else nothing is seeded |
 | `P2P_ADMIN_TOKEN` | — | Protects `/admin/*` |
 | `P2P_REQUIRE_VERIFIED` | `true` | Only route to nodes that passed a benchmark |
 | `P2P_MAX_ATTEMPTS` | `3` | Attempts per request (failover) |
@@ -138,10 +157,12 @@ every reconnect. Phase 2 replaces the join token with per-user enrollment tied t
 | `P2P_QUEUE_TIMEOUT_MS` | `30000` | Wait for a free node before 503 |
 | `P2P_REBENCH_INTERVAL_MS` | `21600000` | Re-verify every 6 h |
 | `P2P_ORCHESTRATOR_URL` | `ws://localhost:8787` | Agent: where to connect |
+| `NEXT_PUBLIC_SUPABASE_URL` / `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` | — | `web/.env.local`; anon key also accepted as `NEXT_PUBLIC_SUPABASE_ANON_KEY` |
+| `NEXT_PUBLIC_ORCHESTRATOR_URL` | `http://localhost:8787` | `web/.env.local`; shown in curl and host setup commands |
 
 ## 5. Roadmap
 
-### Phase 1 — Local end-to-end prototype ✅ (this commit)
+### Phase 1 — Local end-to-end prototype ✅
 - Monorepo, shared protocol, orchestrator, host agent, web placeholders.
 - `/v1/models`, `/v1/chat/completions` (stream + non-stream, usage), API-key auth.
 - WS host registry, heartbeats, reconnect, idle/battery gating, hardware detection.
@@ -149,14 +170,17 @@ every reconnect. Phase 2 replaces the join token with per-user enrollment tied t
 - Mid-stream failover with continuation; per-node ledger in SQLite; admin endpoints.
 - e2e test with mock agents including a host crash mid-stream.
 
-### Phase 2 — Auth, ledger & web dashboard
-- `SupabaseStore` implementing `Store`; SQL migrations in `orchestrator/migrations/`.
-- Supabase Auth for hosts and buyers; per-user host enrollment replaces `P2P_JOIN_TOKEN`.
-- Buyer API key management (create/revoke, per-key rate limits & spend caps) in `/web/buyer`.
-- Host earnings dashboard (`/web/host`): tokens/day per node, uptime, verification state.
-- Pricing table per model family (price per 1M prompt/completion tokens), credits/prepaid balance.
-- Daily ledger roll-ups to stay inside free-tier DB size. Canonical model catalog + aliasing
-  (`llama3.2:3b` ≙ `mlx-community/Llama-3.2-3B-Instruct-4bit`).
+### Phase 2 — Auth, ledger & web dashboard ✅
+- `PostgresStore` (auto-selected by `DATABASE_URL`) + `supabase/migrations/001_init.sql` with RLS.
+- Supabase Auth (email + password); per-user join tokens replace the global token; user-owned API keys.
+- `usage_ledger` with cost/payout micro-cents for every attempt (and node-less failures); size-tier pricing.
+- Web: landing, Host dashboard (join token + setup command, live nodes, tokens, earnings),
+  Buyer dashboard (keys create/revoke, network models, recent requests + spend, curl/SDK playground).
+- Tests: store contract on SQLite + Postgres (PGlite), RLS policies, key hashing, pricing.
+
+Deferred from Phase 2 (pick up first in Phase 3): per-key rate limits & spend caps, prepaid credit
+balance enforcement, daily ledger roll-ups (free-tier DB size), canonical model catalog + aliasing
+(`llama3.2:3b` ≙ `mlx-community/Llama-3.2-3B-Instruct-4bit`), node rename/remove from the dashboard.
 
 ### Phase 3 — Production deploy & automated Stripe payouts
 - Orchestrator on Oracle Always Free VM + Cloudflare Tunnel (`wss://`), systemd/pm2 supervision.
@@ -181,4 +205,7 @@ npm run orchestrator # http://localhost:8787
 npm run agent -- --backend ollama   # or mlx (openai-compat), or mock
 npm run web          # http://localhost:3000
 npm run typecheck && npm test
+npm run build        # all workspaces
+npm run key:create -w orchestrator -- <userId> [label]     # mint a buyer key (headless)
+npm run token:create -w orchestrator -- <userId> [label]   # mint a join token (headless)
 ```

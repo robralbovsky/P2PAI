@@ -1,52 +1,210 @@
-// Host Earnings Dashboard — Phase 2 placeholder.
-// Will read per-node ledger roll-ups from Supabase (see CLAUDE.md §5, Phase 2).
-const placeholderNodes = [
-  { name: "Your Mac (Node #1)", chip: "Apple M-series", status: "—", tokens: "—", earnings: "—" },
-];
+// Host Earnings Dashboard: enroll machines, watch them live, see tokens served and earnings.
+import { formatUsd } from "@p2pai/shared/pricing";
+import { AutoRefresh, SubmitButton } from "@/components/client";
+import { Badge, Card, Empty, Notice, SectionTitle, Stat, fmtInt, td, th, timeAgo } from "@/components/ui";
+import { AGENT_REPO_URL, ORCHESTRATOR_URL } from "@/lib/env";
+import { requireUser } from "@/lib/supabase/server";
+import { revokeJoinToken } from "./actions";
+import { JoinTokenPanel } from "./join-token-panel";
 
-export default function HostDashboard() {
+export const dynamic = "force-dynamic";
+export const metadata = { title: "Host dashboard · p2pAI" };
+
+interface NodeRow {
+  id: string;
+  name: string | null;
+  online: boolean;
+  last_seen_at: string | null;
+  verified: boolean;
+  quarantined: boolean;
+  quarantine_reason: string | null;
+  hardware: { chip: string | null; cpuModel: string; totalMemBytes: number; gpus?: { name: string }[] } | null;
+  models: { id: string }[];
+  tps: Record<string, number>;
+}
+interface StatRow {
+  node_id: string;
+  jobs: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  payout_microcents: number;
+}
+interface TokenRow {
+  id: string;
+  token_prefix: string;
+  label: string;
+  created_at: string;
+  expires_at: string | null;
+  revoked_at: string | null;
+  last_used_at: string | null;
+  use_count: number;
+}
+
+/** "online" flag + a heartbeat-written timestamp: stale rows mean the orchestrator lost track. */
+const ONLINE_GRACE_MS = 3 * 60_000;
+
+function status(n: NodeRow) {
+  if (n.quarantined) return <Badge tone="red">quarantined</Badge>;
+  const live = n.online && n.last_seen_at && Date.now() - new Date(n.last_seen_at).getTime() < ONLINE_GRACE_MS;
+  if (!live) return <Badge>offline</Badge>;
+  return n.verified ? <Badge tone="green">online · verified</Badge> : <Badge tone="amber">online · verifying</Badge>;
+}
+
+export default async function HostDashboard() {
+  const { supabase } = await requireUser("/host");
+  const [nodesRes, statsRes, tokensRes] = await Promise.all([
+    supabase
+      .from("nodes")
+      .select("id, name, online, last_seen_at, verified, quarantined, quarantine_reason, hardware, models, tps")
+      .order("created_at", { ascending: true }),
+    supabase.from("host_node_stats").select("node_id, jobs, prompt_tokens, completion_tokens, payout_microcents"),
+    supabase
+      .from("join_tokens")
+      .select("id, token_prefix, label, created_at, expires_at, revoked_at, last_used_at, use_count")
+      .order("created_at", { ascending: false })
+      .limit(20),
+  ]);
+  const error = nodesRes.error ?? statsRes.error ?? tokensRes.error;
+  const nodes = (nodesRes.data ?? []) as NodeRow[];
+  const stats = new Map(((statsRes.data ?? []) as StatRow[]).map((s) => [s.node_id, s]));
+  const tokens = (tokensRes.data ?? []) as TokenRow[];
+
+  const totals = [...stats.values()].reduce(
+    (t, s) => ({ tokens: t.tokens + Number(s.prompt_tokens) + Number(s.completion_tokens), jobs: t.jobs + Number(s.jobs), payout: t.payout + Number(s.payout_microcents) }),
+    { tokens: 0, jobs: 0, payout: 0 },
+  );
+  const onlineCount = nodes.filter((n) => n.online && !n.quarantined).length;
+
   return (
-    <div className="space-y-8">
+    <div className="space-y-10">
+      <AutoRefresh ms={10_000} />
       <div>
-        <h1 className="text-2xl font-semibold tracking-tight">Host earnings</h1>
-        <p className="mt-1 text-sm text-zinc-500">Phase 2: sign in with Supabase Auth to see your nodes, tokens served and payouts.</p>
+        <h1 className="text-2xl font-semibold tracking-tight">Host dashboard</h1>
+        <p className="mt-1 text-sm text-zinc-500">Connect machines, watch them serve, track what you have earned. Refreshes every 10 s.</p>
       </div>
 
-      <div className="grid gap-4 sm:grid-cols-3">
-        {["Tokens served (30d)", "Estimated earnings", "Next payout"].map((label) => (
-          <div key={label} className="rounded-lg border border-dashed border-zinc-300 p-5 dark:border-zinc-700">
-            <div className="text-sm text-zinc-500">{label}</div>
-            <div className="mt-1 text-2xl font-semibold text-zinc-400">—</div>
-          </div>
-        ))}
+      {error ? <Notice tone="red">Could not load your data: {error.message}. Has supabase/migrations/001_init.sql been applied?</Notice> : null}
+
+      <div className="grid gap-4 sm:grid-cols-4">
+        <Stat label="Machines" value={nodes.length} hint={`${onlineCount} online`} />
+        <Stat label="Jobs served" value={fmtInt(totals.jobs)} />
+        <Stat label="Tokens served" value={fmtInt(totals.tokens)} hint="prompt + completion" />
+        <Stat label="Estimated earnings" value={formatUsd(totals.payout)} hint="accrued, payouts in Phase 3" />
       </div>
 
-      <table className="w-full text-left text-sm">
-        <thead className="border-b border-zinc-200 text-zinc-500 dark:border-zinc-800">
-          <tr>
-            <th className="py-2 font-medium">Node</th>
-            <th className="py-2 font-medium">Hardware</th>
-            <th className="py-2 font-medium">Status</th>
-            <th className="py-2 font-medium">Tokens</th>
-            <th className="py-2 font-medium">Earnings</th>
-          </tr>
-        </thead>
-        <tbody>
-          {placeholderNodes.map((n) => (
-            <tr key={n.name} className="border-b border-zinc-100 dark:border-zinc-900">
-              <td className="py-2">{n.name}</td>
-              <td className="py-2">{n.chip}</td>
-              <td className="py-2">{n.status}</td>
-              <td className="py-2 tabular-nums">{n.tokens}</td>
-              <td className="py-2 tabular-nums">{n.earnings}</td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
+      <section>
+        <SectionTitle title="Connect a machine" subtitle="Generate a join token and run the command on the Mac or PC you want to share." />
+        <JoinTokenPanel orchestratorUrl={ORCHESTRATOR_URL} repoUrl={AGENT_REPO_URL} />
+      </section>
 
-      <p className="text-sm text-zinc-500">
-        Until then, operators can read the live ledger with <code className="font-mono">GET /admin/ledger</code> on the orchestrator.
-      </p>
+      <section>
+        <SectionTitle title="Your machines" />
+        <Card className="overflow-x-auto">
+          {nodes.length === 0 ? (
+            <Empty>No machines yet. Generate a join token above and run the setup command.</Empty>
+          ) : (
+            <table className="w-full">
+              <thead className="border-b border-zinc-800">
+                <tr>
+                  <th className={th}>Machine</th>
+                  <th className={th}>Hardware</th>
+                  <th className={th}>Models</th>
+                  <th className={th}>Status</th>
+                  <th className={th}>Last seen</th>
+                  <th className={`${th} text-right`}>Tokens</th>
+                  <th className={`${th} text-right`}>Earned</th>
+                </tr>
+              </thead>
+              <tbody>
+                {nodes.map((n) => {
+                  const s = stats.get(n.id);
+                  const hw = n.hardware;
+                  return (
+                    <tr key={n.id} className="border-b border-zinc-800/60 last:border-0">
+                      <td className={td}>
+                        <div className="font-medium text-zinc-100">{n.name ?? "unnamed"}</div>
+                        <div className="font-mono text-xs text-zinc-500">{n.id}</div>
+                      </td>
+                      <td className={td}>
+                        <div>{hw?.chip ?? hw?.cpuModel ?? "unknown"}</div>
+                        <div className="text-xs text-zinc-500">
+                          {hw ? `${Math.round(hw.totalMemBytes / 1024 ** 3)} GB RAM` : ""}
+                          {hw?.gpus?.length ? ` · ${hw.gpus.map((g) => g.name).join(", ")}` : ""}
+                        </div>
+                      </td>
+                      <td className={td}>
+                        <div className="flex flex-wrap gap-1">
+                          {(n.models ?? []).map((m) => (
+                            <span key={m.id} className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-xs text-zinc-300">
+                              {m.id}
+                              {n.tps?.[m.id] ? <span className="text-zinc-500"> · {n.tps[m.id]!.toFixed(0)} tok/s</span> : null}
+                            </span>
+                          ))}
+                        </div>
+                      </td>
+                      <td className={td}>
+                        {status(n)}
+                        {n.quarantined && n.quarantine_reason ? <div className="mt-1 max-w-56 text-xs text-red-400/80">{n.quarantine_reason}</div> : null}
+                      </td>
+                      <td className={`${td} whitespace-nowrap text-zinc-500`}>{timeAgo(n.last_seen_at)}</td>
+                      <td className={`${td} text-right tabular-nums`}>{fmtInt(Number(s?.prompt_tokens ?? 0) + Number(s?.completion_tokens ?? 0))}</td>
+                      <td className={`${td} text-right tabular-nums`}>{formatUsd(Number(s?.payout_microcents ?? 0))}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          )}
+        </Card>
+      </section>
+
+      <section>
+        <SectionTitle title="Join tokens" subtitle="Revoking a token stops new enrollments; already-connected machines keep working." />
+        <Card className="overflow-x-auto">
+          {tokens.length === 0 ? (
+            <Empty>No join tokens yet.</Empty>
+          ) : (
+            <table className="w-full">
+              <thead className="border-b border-zinc-800">
+                <tr>
+                  <th className={th}>Label</th>
+                  <th className={th}>Token</th>
+                  <th className={th}>Created</th>
+                  <th className={th}>Used</th>
+                  <th className={th}>Status</th>
+                  <th className={th} />
+                </tr>
+              </thead>
+              <tbody>
+                {tokens.map((t) => {
+                  const expired = t.expires_at !== null && new Date(t.expires_at) < new Date();
+                  return (
+                    <tr key={t.id} className="border-b border-zinc-800/60 last:border-0">
+                      <td className={td}>{t.label}</td>
+                      <td className={`${td} font-mono text-xs`}>{t.token_prefix}…</td>
+                      <td className={`${td} text-zinc-500`}>{timeAgo(t.created_at)}</td>
+                      <td className={`${td} text-zinc-500`}>
+                        {t.use_count}× {t.last_used_at ? `· ${timeAgo(t.last_used_at)}` : ""}
+                      </td>
+                      <td className={td}>{t.revoked_at ? <Badge tone="red">revoked</Badge> : expired ? <Badge>expired</Badge> : <Badge tone="green">active</Badge>}</td>
+                      <td className={`${td} text-right`}>
+                        {!t.revoked_at && !expired ? (
+                          <form action={revokeJoinToken}>
+                            <input type="hidden" name="id" value={t.id} />
+                            <SubmitButton variant="danger" pendingText="Revoking…">
+                              Revoke
+                            </SubmitButton>
+                          </form>
+                        ) : null}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          )}
+        </Card>
+      </section>
     </div>
   );
 }

@@ -3,10 +3,13 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "bin": { "p2pai-agent": "src/index.ts" },
+  "bin": {
+    "p2pai-agent": "src/index.ts"
+  },
   "scripts": {
     "start": "tsx src/index.ts",
-    "typecheck": "tsc -p tsconfig.json"
+    "typecheck": "tsc -p tsconfig.json",
+    "build": "tsc -p tsconfig.json"
   },
   "dependencies": {
     "@p2pai/shared": "*",

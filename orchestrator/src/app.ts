@@ -1,6 +1,7 @@
 // Composition root, separate from index.ts so tests/scripts can boot it programmatically.
+import { hashSecret } from "@p2pai/shared/keys";
 import type { Config } from "./config";
-import { SqliteStore } from "./db/sqlite";
+import { createStore } from "./db";
 import type { Store } from "./db/store";
 import { AdminApi } from "./api/admin";
 import { OpenAiApi } from "./api/openai";
@@ -9,21 +10,39 @@ import { Dispatcher } from "./inference/dispatcher";
 import { log } from "./log";
 import { Registry } from "./nodes/registry";
 import { Verifier } from "./nodes/verifier";
-import { newId, sha256 } from "./util/ids";
+import { newId } from "./util/ids";
 
-export async function startOrchestrator(cfg: Config, store: Store = new SqliteStore(cfg.dbPath)) {
+/**
+ * Dev convenience: seed P2P_DEV_API_KEY / P2P_DEV_JOIN_TOKEN as secrets owned by a dev user, so the
+ * local quick-start works without the web dashboard. On Postgres this only happens when
+ * P2P_DEV_USER_ID names a real Supabase auth user (foreign keys require it).
+ */
+async function seedDevSecrets(cfg: Config, store: Store) {
+  const userId = cfg.devUserId ?? (store.kind === "sqlite" ? "local-dev" : undefined);
+  if (!userId) {
+    if (cfg.devApiKey || cfg.devJoinToken) log.info("Postgres mode: dev key/token not seeded (set P2P_DEV_USER_ID to a Supabase user id to enable)");
+    return;
+  }
+  if (cfg.devApiKey && !(await store.apiKeyExists(hashSecret(cfg.devApiKey)))) {
+    await store.createApiKey({ id: newId("key", 8), userId, hash: hashSecret(cfg.devApiKey), prefix: cfg.devApiKey.slice(0, 12), label: "dev (P2P_DEV_API_KEY)" });
+    log.info("seeded dev API key", { userId });
+  }
+  if (cfg.devJoinToken && !(await store.joinTokenExists(hashSecret(cfg.devJoinToken)))) {
+    await store.createJoinToken({ id: newId("jt", 8), userId, hash: hashSecret(cfg.devJoinToken), prefix: cfg.devJoinToken.slice(0, 12), label: "dev (P2P_DEV_JOIN_TOKEN)", expiresAt: null });
+    log.info("seeded dev join token", { userId });
+  }
+}
+
+export async function startOrchestrator(cfg: Config, store: Store = createStore(cfg)) {
   await store.init();
+  log.info("store ready", { kind: store.kind });
 
   // Self-healing on boot: nothing from a previous process is live anymore.
   const offline = await store.markAllNodesOffline();
   const aborted = await store.abortRunningRequests();
   if (offline || aborted) log.info("recovered from previous run", { nodesMarkedOffline: offline, requestsAborted: aborted });
 
-  if (cfg.devApiKey && !(await store.apiKeyExists(sha256(cfg.devApiKey)))) {
-    await store.createApiKey({ id: newId("key", 8), hash: sha256(cfg.devApiKey), label: "dev (P2P_DEV_API_KEY)" });
-    log.info("seeded dev API key from P2P_DEV_API_KEY");
-  }
-  if (!cfg.joinToken) log.warn("P2P_JOIN_TOKEN not set: new hosts cannot enroll (run `npm run setup`)");
+  await seedDevSecrets(cfg, store);
 
   const registry = new Registry(store, cfg);
   const verifier = new Verifier(store, registry, cfg);
@@ -44,8 +63,9 @@ export async function startOrchestrator(cfg: Config, store: Store = new SqliteSt
   log.info("orchestrator listening", {
     api: `http://localhost:${port}/v1`,
     hostsWs: `ws://localhost:${port}/ws/host`,
+    bind: cfg.host,
     requireVerified: cfg.requireVerified,
-    db: cfg.dbPath,
+    store: store.kind === "sqlite" ? cfg.dbPath : "postgres (DATABASE_URL)",
   });
 
   let stopping = false;

@@ -8,15 +8,20 @@
     "dev": "tsx watch src/index.ts",
     "typecheck": "tsc -p tsconfig.json",
     "test": "tsx --test test/*.test.ts",
-    "key:create": "tsx scripts/create-key.ts"
+    "key:create": "tsx scripts/create-key.ts key",
+    "token:create": "tsx scripts/create-key.ts token",
+    "build": "tsc -p tsconfig.json"
   },
   "dependencies": {
     "@p2pai/shared": "*",
+    "pg": "^8.23.1",
     "ws": "^8.18.0",
     "zod": "^4.1.0"
   },
   "devDependencies": {
+    "@electric-sql/pglite": "^0.6.1",
     "@types/node": "^24.19.4",
+    "@types/pg": "^8.23.1",
     "@types/ws": "^8.5.12",
     "tsx": "^4.20.0",
     "typescript": "^5.9.3"

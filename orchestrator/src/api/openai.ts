@@ -7,7 +7,8 @@ import type { ApiKeyRecord, Store } from "../db/store";
 import type { CompletionResult, Dispatcher } from "../inference/dispatcher";
 import { log } from "../log";
 import type { Registry } from "../nodes/registry";
-import { newId, sha256 } from "../util/ids";
+import { hashSecret } from "@p2pai/shared/keys";
+import { newId } from "../util/ids";
 import { CORS_HEADERS, HttpError, bearer, readJson, sendError, sendJson } from "./http-util";
 
 const ContentPart = z.object({ type: z.string(), text: z.string().optional() });
@@ -83,8 +84,10 @@ export class OpenAiApi {
   async authenticate(req: IncomingMessage): Promise<ApiKeyRecord> {
     const token = bearer(req);
     if (!token) throw new HttpError(401, "Missing API key. Send 'Authorization: Bearer <key>'.", "invalid_request_error", "invalid_api_key");
-    const key = await this.store.findApiKeyByHash(sha256(token));
-    if (!key || key.revoked) throw new HttpError(401, "Invalid API key.", "invalid_request_error", "invalid_api_key");
+    const key = await this.store.findApiKeyByHash(hashSecret(token));
+    if (!key) throw new HttpError(401, "Invalid API key.", "invalid_request_error", "invalid_api_key");
+    if (key.revoked) throw new HttpError(401, "This API key has been revoked.", "invalid_request_error", "invalid_api_key");
+    void this.store.touchApiKey(key.id).catch((err) => log.warn("touchApiKey failed", { err: String(err) }));
     return key;
   }
 
@@ -130,7 +133,7 @@ export class OpenAiApi {
       if (!res.writableFinished) abort.abort();
     });
 
-    await this.store.createRequest({ id, apiKeyId: key.id, model, stream });
+    await this.store.createRequest({ id, apiKeyId: key.id, userId: key.userId, model, stream });
 
     let keepalive: NodeJS.Timeout | undefined;
     const chunk = (delta: Record<string, unknown>, finishReason: string | null, extra: Record<string, unknown> = {}) =>
@@ -147,7 +150,7 @@ export class OpenAiApi {
     let result: CompletionResult;
     try {
       result = await this.dispatcher.run(
-        { requestId: id, apiKeyId: key.id, model, messages, params: toParams(body), stream },
+        { requestId: id, apiKeyId: key.id, userId: key.userId, model, messages, params: toParams(body), stream },
         {
           onAssigned: () => {
             if (!stream) return;
@@ -182,6 +185,7 @@ export class OpenAiApi {
       status: result.status,
       attempts: result.attempts,
       usage: result.usage,
+      costMicrocents: result.costMicrocents,
       error: result.error?.message ?? null,
     });
     log.info("request finished", {
@@ -191,6 +195,7 @@ export class OpenAiApi {
       attempts: result.attempts,
       nodes: result.nodes,
       usage,
+      costMicrocents: result.costMicrocents,
     });
 
     if (result.status === "client_closed") {

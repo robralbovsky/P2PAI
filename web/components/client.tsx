@@ -1,0 +1,67 @@
+"use client";
+// Interactive bits: copy-to-clipboard, pending-aware submit button, periodic refresh.
+import { useRouter } from "next/navigation";
+import { useEffect, useState, type ReactNode } from "react";
+import { useFormStatus } from "react-dom";
+
+export function CopyButton({ text, label = "Copy" }: { text: string; label?: string }) {
+  const [copied, setCopied] = useState(false);
+  return (
+    <button
+      type="button"
+      onClick={async () => {
+        await navigator.clipboard.writeText(text);
+        setCopied(true);
+        setTimeout(() => setCopied(false), 1500);
+      }}
+      className="shrink-0 rounded-md border border-zinc-700 bg-zinc-800 px-2.5 py-1 text-xs font-medium text-zinc-200 hover:bg-zinc-700"
+    >
+      {copied ? "Copied" : label}
+    </button>
+  );
+}
+
+export function CodeBlock({ code }: { code: string }) {
+  return (
+    <div className="relative rounded-lg border border-zinc-800 bg-black/60">
+      <div className="absolute right-2 top-2">
+        <CopyButton text={code} />
+      </div>
+      <pre className="overflow-x-auto p-4 pr-20 font-mono text-[13px] leading-relaxed text-zinc-200">{code}</pre>
+    </div>
+  );
+}
+
+export function SubmitButton({
+  children,
+  variant = "primary",
+  pendingText,
+}: {
+  children: ReactNode;
+  variant?: "primary" | "danger" | "ghost";
+  pendingText?: string;
+}) {
+  const { pending } = useFormStatus();
+  const styles = {
+    primary: "bg-emerald-500 text-zinc-950 hover:bg-emerald-400",
+    danger: "border border-red-500/40 text-red-400 hover:bg-red-500/10",
+    ghost: "border border-zinc-700 text-zinc-300 hover:bg-zinc-800",
+  }[variant];
+  return (
+    <button type="submit" disabled={pending} className={`rounded-md px-3.5 py-2 text-sm font-medium transition disabled:opacity-50 ${styles}`}>
+      {pending ? (pendingText ?? "Working…") : children}
+    </button>
+  );
+}
+
+/** Re-render the server component every `ms` so dashboards stay live without websockets. */
+export function AutoRefresh({ ms = 10_000 }: { ms?: number }) {
+  const router = useRouter();
+  useEffect(() => {
+    const id = setInterval(() => {
+      if (document.visibilityState === "visible") router.refresh();
+    }, ms);
+    return () => clearInterval(id);
+  }, [ms, router]);
+  return null;
+}
