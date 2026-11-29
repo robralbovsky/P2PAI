@@ -9,7 +9,7 @@ import { log } from "../log";
 import type { Registry } from "../nodes/registry";
 import { hashSecret } from "@p2pai/shared/keys";
 import { newId } from "../util/ids";
-import { CORS_HEADERS, HttpError, bearer, readJson, sendError, sendJson } from "./http-util";
+import { HttpError, bearer, readJson, sendError, sendJson } from "./http-util";
 
 const ContentPart = z.object({ type: z.string(), text: z.string().optional() });
 const ChatMessageIn = z.object({
@@ -159,7 +159,6 @@ export class OpenAiApi {
               "Cache-Control": "no-cache, no-transform",
               Connection: "keep-alive",
               "X-Accel-Buffering": "no",
-              ...CORS_HEADERS,
             });
             res.flushHeaders();
             res.write(chunk({ role: "assistant", content: "" }, null));

@@ -215,6 +215,58 @@ as belonging to the user `local-dev`. For headless setups, `POST /admin/join-tok
 
 ---
 
+## Phase 3: deploy ($0: Oracle Cloud + Cloudflare Tunnel + Vercel)
+
+```
+Vercel Hobby (web/) ──► https://api.YOURDOMAIN.com ◄── Cloudflare Tunnel ◄── Oracle Always Free VM (orchestrator, systemd)
+                                ▲                                                        │
+              host agents: wss://api.YOURDOMAIN.com/ws/host                    Supabase Postgres (free)
+```
+
+### Orchestrator → Oracle Cloud VM
+
+Follow **[deploy/ORACLE_CLOUD.md](deploy/ORACLE_CLOUD.md)**. It has copy-paste commands for every step:
+
+- Node 26 LTS on Ubuntu ARM64, clone, `npm run build -w orchestrator`.
+- `.env` with `P2P_HOST=127.0.0.1`, the systemd unit ([deploy/p2pai-orchestrator.service](deploy/p2pai-orchestrator.service)).
+- `cloudflared`: a quick tunnel for testing, a named tunnel for a custom domain.
+- Updates.
+
+Production behaviour:
+
+| Concern | What the orchestrator does |
+|---|---|
+| Cloudflare's ~100 s idle WebSocket cutoff | Pings every host every 20 s. Agents ping too and drop a socket that has been silent for 50 s, then reconnect with exponential backoff and jitter. |
+| Restarts (`systemctl restart`) | On SIGTERM/SIGINT: `/health` returns 503, new completions get 503, in-flight completions drain (up to `P2P_SHUTDOWN_GRACE_MS`). Then host sockets close with code 1012 (agents reconnect in about 1–2 s), followed by the HTTP server and the Postgres pool. Exits 0. |
+| Health | `GET /health` runs `select 1` against the DB (with a timeout). It returns 200 `{"ok":true,"db":{"ok":true,...}}`, or 503 `db_unavailable` / `shutting_down`. Driver errors are logged, never returned. |
+| CORS | `P2P_CORS_ORIGIN`: comma-separated allow-list, or `*` (the default; fine because API keys are bearer tokens, not cookies). |
+| Proxy headers | `X-Forwarded-For`, `X-Forwarded-Proto` and `CF-Connecting-IP` are trusted only from loopback, i.e. cloudflared on the same VM (`P2P_TRUST_PROXY`). |
+
+### Web → Vercel Hobby
+
+1. Go to https://vercel.com/new and import the GitHub repo.
+2. Set **Root Directory** to `web`. Leave "Include files outside the root directory" enabled (the default).
+   Framework: Next.js (auto-detected). [`web/vercel.json`](web/vercel.json) runs `npm ci` at the monorepo root,
+   so the `@p2pai/shared` workspace resolves. No other build settings are needed.
+3. **Environment Variables** checklist (Production and Preview):
+
+   | Variable | Value |
+   |---|---|
+   | `NEXT_PUBLIC_SUPABASE_URL` | `https://YOUR-PROJECT-REF.supabase.co` |
+   | `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` | `sb_publishable_...` (or `NEXT_PUBLIC_SUPABASE_ANON_KEY` on older projects) |
+   | `NEXT_PUBLIC_ORCHESTRATOR_URL` | `https://api.YOURDOMAIN.com`. Use the `https://` form: the Host Dashboard converts it to `wss://` for the agent's `--orchestrator` flag, and the buyer curl and SDK snippets keep `https://`. |
+   | `NEXT_PUBLIC_AGENT_REPO_URL` | optional; defaults to this repo |
+
+   Never add the Supabase `service_role` / secret key: the web app doesn't need it.
+4. Click **Deploy**. `NEXT_PUBLIC_*` values are inlined at build time, so redeploy after you change them.
+5. In Supabase, open **Authentication → URL Configuration**. Set **Site URL** to `https://YOUR-APP.vercel.app` and add
+   `https://YOUR-APP.vercel.app/auth/confirm` to **Redirect URLs**.
+6. On the VM, set `P2P_CORS_ORIGIN=https://YOUR-APP.vercel.app` in `/opt/p2pai/.env`, then run `sudo systemctl restart p2pai-orchestrator`.
+
+To check the same build locally: `npm ci && npm run build -w web`.
+
+---
+
 ## Windows (PowerShell) equivalents
 
 Steps 1, 3, 4 and 7 are the same commands. For steps 5 and 6:
@@ -278,23 +330,24 @@ npm run agent -- --allow-battery         # MacBooks pause on battery by default
 
 ```bash
 npm run typecheck
-npm test        # 50 tests: e2e (real orchestrator + mock agents), store contract on SQLite AND Postgres,
-                # RLS policies, key hashing, pricing, anti-spoofing math
-npm run build   # all workspaces (tsc + next build)
+npm test        # 67 tests: e2e (real orchestrator + mock agents), store contract on SQLite AND Postgres,
+                # RLS policies, key hashing, pricing, anti-spoofing math, CORS / proxy headers,
+                # https→wss conversion, dashboard snippets, /health DB status, graceful shutdown
+npm run build   # all workspaces (tsc, orchestrator bundle → dist/index.mjs, next build)
 ```
 
 Postgres tests use [PGlite](https://pglite.dev), which is real Postgres compiled to WASM and runs in-process. They apply
 `supabase/migrations/001_init.sql` exactly as written, so you don't need a Supabase project or Docker to run them.
 
-## What's implemented (Phases 1–2)
+## What's implemented (Phases 1–3)
 
 | Area | Behaviour |
 |---|---|
-| API | `/v1/models` and `/v1/chat/completions` (stream and non-stream). OpenAI error envelope. `stream_options.include_usage`. Usage is also attached to the final chunk. SSE keepalives during cold model loads. CORS. |
+| API | `/v1/models` and `/v1/chat/completions` (stream and non-stream). OpenAI error envelope. `stream_options.include_usage`. Usage is also attached to the final chunk. SSE keepalives during cold model loads. CORS allow-list (`P2P_CORS_ORIGIN`). |
 | Auth | Supabase email/password accounts. Buyer API keys and host join tokens belong to a user and are stored as SHA-256 hashes. Hosts enroll once with a join token, then authenticate with their node ID and secret. |
 | Routing | Picks the node with the fewest active jobs, then the highest measured tok/s. Waits for capacity up to `P2P_QUEUE_TIMEOUT_MS`. |
 | Failover | First-token and stall timeouts. If a node disconnects or errors, the request moves to another node and continues from the text already delivered (up to 3 attempts). If the client disconnects, the job is cancelled on the node. |
-| Health | WebSocket pings, 10 s heartbeats, 35 s dead-node detection. Repeated failures put a node in cooldown, which ends automatically. Agents reconnect with backoff and jitter. On boot, the orchestrator cleans up state left by the previous run. |
+| Health | WebSocket pings, 10 s heartbeats, 35 s dead-node detection. Repeated failures put a node in cooldown, which ends automatically. Agents reconnect with backoff and jitter. On boot, the orchestrator cleans up state left by the previous run. Graceful SIGTERM drain. `/health` checks the DB. |
 | Verification | Nonce-echo benchmark. tok/s is measured by the orchestrator, not reported by the host. Bandwidth-ceiling spoof detection, which quarantines the node. Re-verification every 6 h and whenever the node's model list changes. |
 | Ledger | `usage_ledger`: one row per node attempt, with buyer cost and host payout in micro-cents. The usage counts that hosts report are capped by what the orchestrator can bound, and both the reported and credited counts are stored. SQLite or Postgres. |
 | Host agent | Detects chip, RAM and GPU. Reads macOS idle time and battery state, and Windows idle time. Backends: Ollama, any OpenAI-compatible server (MLX, LM Studio, llama.cpp) and mock. Graceful drain on Ctrl+C. |
@@ -304,6 +357,8 @@ These are tracked in the CLAUDE.md roadmap.
 
 ## Troubleshooting
 
+- **Dashboard shows "Orchestrator unreachable"** on Vercel: `NEXT_PUBLIC_ORCHESTRATOR_URL` must be the public `https://` tunnel URL
+  (not localhost), and you have to redeploy after changing it.
 - **`503 no_capacity`**: the node isn't verified yet, is busy, or is paused (user active or on battery).
   Check `GET /admin/nodes` and look at `live.availability.reason`.
 - **`404 model_not_found`**: the model ID must match exactly what `GET /v1/models` lists.

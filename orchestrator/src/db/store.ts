@@ -127,6 +127,8 @@ export interface Store {
   readonly kind: "sqlite" | "postgres";
   init(): Promise<void>;
   close(): Promise<void>;
+  /** Cheap liveness probe (`select 1`) for /health. Rejects if the database is unreachable. */
+  ping(): Promise<void>;
 
   // Nodes
   getNode(id: string): Promise<NodeRecord | null>;

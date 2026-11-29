@@ -2,7 +2,7 @@
 import { formatUsd } from "@p2pai/shared/pricing";
 import { AutoRefresh, SubmitButton } from "@/components/client";
 import { Badge, Card, Empty, Notice, SectionTitle, Stat, fmtInt, td, th, timeAgo } from "@/components/ui";
-import { AGENT_REPO_URL, ORCHESTRATOR_URL } from "@/lib/env";
+import { AGENT_REPO_URL, ORCHESTRATOR_WS_URL } from "@/lib/env";
 import { requireUser } from "@/lib/supabase/server";
 import { revokeJoinToken } from "./actions";
 import { JoinTokenPanel } from "./join-token-panel";
@@ -94,7 +94,7 @@ export default async function HostDashboard() {
 
       <section>
         <SectionTitle title="Connect a machine" subtitle="Generate a join token and run the command on the Mac or PC you want to share." />
-        <JoinTokenPanel orchestratorUrl={ORCHESTRATOR_URL} repoUrl={AGENT_REPO_URL} />
+        <JoinTokenPanel orchestratorWsUrl={ORCHESTRATOR_WS_URL} repoUrl={AGENT_REPO_URL} />
       </section>
 
       <section>

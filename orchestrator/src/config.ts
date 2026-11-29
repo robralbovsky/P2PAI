@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
+import { parseCorsOrigins } from "./api/http-util";
 
 const rootEnv = fileURLToPath(new URL("../../.env", import.meta.url));
 // Real env vars win over .env (loadEnvFile does not overwrite existing keys).
@@ -35,6 +36,13 @@ export const config = {
   /** Seeded as a join token owned by devUserId (P2P_JOIN_TOKEN accepted for Phase 1 .env files). */
   devJoinToken: env("P2P_DEV_JOIN_TOKEN") ?? env("P2P_JOIN_TOKEN"),
   adminToken: env("P2P_ADMIN_TOKEN"),
+  /** Browser origins allowed to call the HTTP API (comma-separated). "*" = any (dev default). */
+  corsOrigins: parseCorsOrigins(env("P2P_CORS_ORIGIN")),
+  /**
+   * Honour X-Forwarded-For / X-Forwarded-Proto / CF-Connecting-IP: "loopback" (default) trusts them
+   * only from 127.0.0.1/::1 (cloudflared on the same VM); true = always; false = never.
+   */
+  trustProxy: ((v) => (v === undefined || v === "" || v === "loopback" ? "loopback" : /^(1|true|yes|on)$/i.test(v)))(env("P2P_TRUST_PROXY")) as boolean | "loopback",
   requireVerified: bool("P2P_REQUIRE_VERIFIED", true),
   maxAttempts: num("P2P_MAX_ATTEMPTS", 3),
   firstTokenTimeoutMs: num("P2P_FIRST_TOKEN_TIMEOUT_MS", 120_000),
@@ -43,6 +51,12 @@ export const config = {
   rebenchIntervalMs: num("P2P_REBENCH_INTERVAL_MS", 6 * 60 * 60 * 1000),
   benchRetryMs: num("P2P_BENCH_RETRY_MS", 10 * 60 * 1000),
   heartbeatIntervalMs: num("P2P_HEARTBEAT_INTERVAL_MS", 10_000),
+  /** WS ping interval. Cloudflare Tunnel drops WebSockets idle for ~100 s; 20 s stays far below. */
+  wsPingIntervalMs: num("P2P_WS_PING_INTERVAL_MS", 20_000),
+  /** On SIGTERM: how long in-flight completions may keep streaming before sockets are cut. */
+  shutdownGraceMs: num("P2P_SHUTDOWN_GRACE_MS", 8_000),
+  /** /health fails (503) if the database does not answer `select 1` within this time. */
+  healthDbTimeoutMs: num("P2P_HEALTH_DB_TIMEOUT_MS", 2_000),
   /** Node is considered dead after this long without any frame. */
   nodeStaleMs: num("P2P_NODE_STALE_MS", 35_000),
   /** Consecutive failures before a node enters cooldown. */

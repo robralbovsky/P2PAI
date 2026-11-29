@@ -10,7 +10,8 @@
     "test": "tsx --test test/*.test.ts",
     "key:create": "tsx scripts/create-key.ts key",
     "token:create": "tsx scripts/create-key.ts token",
-    "build": "tsc -p tsconfig.json"
+    "build": "tsc -p tsconfig.json && node scripts/bundle.mjs",
+    "start:prod": "node --enable-source-maps dist/index.mjs"
   },
   "dependencies": {
     "@p2pai/shared": "*",
@@ -23,6 +24,7 @@
     "@types/node": "^24.19.4",
     "@types/pg": "^8.23.1",
     "@types/ws": "^8.5.12",
+    "esbuild": "^0.28.2",
     "tsx": "^4.20.0",
     "typescript": "^5.9.3"
   }

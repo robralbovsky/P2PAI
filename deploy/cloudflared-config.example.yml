@@ -1,0 +1,14 @@
+# /etc/cloudflared/config.yml for a *named* Cloudflare Tunnel (custom domain).
+# Replace TUNNEL_ID (from `cloudflared tunnel create p2pai`) and api.example.com. See deploy/ORACLE_CLOUD.md.
+tunnel: TUNNEL_ID
+credentials-file: /etc/cloudflared/TUNNEL_ID.json
+
+ingress:
+  # One hostname serves both the HTTP API (https://) and host agents (wss://.../ws/host).
+  - hostname: api.example.com
+    service: http://127.0.0.1:8787
+    originRequest:
+      connectTimeout: 10s
+      # Keep idle origin connections below the orchestrator's 65 s keep-alive so they are never reused stale.
+      keepAliveTimeout: 60s
+  - service: http_status:404

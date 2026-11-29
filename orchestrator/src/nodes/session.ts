@@ -106,13 +106,13 @@ export class NodeSession {
   }
 
   /** Tear down: fail every in-flight job over to the dispatcher. Idempotent. */
-  close(reason: string) {
+  close(reason: string, code = 4000) {
     if (this.closed) return;
     this.closed = true;
     const pending = [...this.jobs.values()];
     this.jobs.clear();
     try {
-      this.ws.close(4000, reason.slice(0, 120));
+      this.ws.close(code, reason.slice(0, 120));
     } catch (err) {
       log.debug("ws close failed", { nodeId: this.id, err: String(err) });
     }

@@ -2,20 +2,14 @@
 import { useActionState } from "react";
 import { CodeBlock, SubmitButton } from "@/components/client";
 import { Card, Notice } from "@/components/ui";
+import { hostSetup } from "@/lib/snippets";
 import { type JoinTokenState, generateJoinToken } from "./actions";
 
-export function JoinTokenPanel({ orchestratorUrl, repoUrl }: { orchestratorUrl: string; repoUrl: string }) {
+/** `orchestratorWsUrl` is the ws:// / wss:// form: agents dial the WebSocket directly. */
+export function JoinTokenPanel({ orchestratorWsUrl, repoUrl }: { orchestratorWsUrl: string; repoUrl: string }) {
   const [state, action] = useActionState<JoinTokenState, FormData>(generateJoinToken, {});
 
-  const setup = state.token
-    ? [
-        `git clone ${repoUrl} p2pai && cd p2pai && npm install`,
-        `ollama pull llama3.2:3b   # or any chat model`,
-        `npm run agent -- --backend ollama \\`,
-        `  --orchestrator ${orchestratorUrl} \\`,
-        `  --join-token ${state.token}`,
-      ].join("\n")
-    : null;
+  const setup = state.token ? hostSetup(repoUrl, orchestratorWsUrl, state.token) : null;
 
   return (
     <Card className="p-5">

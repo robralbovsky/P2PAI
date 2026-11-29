@@ -1,41 +1,104 @@
 import { createServer, type Server } from "node:http";
 import { HOST_WS_PATH } from "@p2pai/shared";
+import type { Config } from "../config";
+import type { Store } from "../db/store";
 import { log } from "../log";
 import type { Registry } from "../nodes/registry";
 import type { AdminApi } from "./admin";
-import { CORS_HEADERS, HttpError, sendError, sendJson } from "./http-util";
+import { HttpError, corsHeaders, proxyInfo, sendError, sendJson } from "./http-util";
 import type { OpenAiApi } from "./openai";
 
-export function createHttpServer(deps: { registry: Registry; openai: OpenAiApi; admin: AdminApi }): Server {
-  const { registry, openai, admin } = deps;
+export interface HttpDeps {
+  registry: Registry;
+  openai: OpenAiApi;
+  admin: AdminApi;
+  store: Store;
+  cfg: Pick<Config, "corsOrigins" | "trustProxy" | "healthDbTimeoutMs">;
+}
+
+/** Shared with app.ts so shutdown can drain: stop taking work, then wait for in-flight completions. */
+export interface ServerState {
+  draining: boolean;
+  inflight: number;
+}
+
+export type HttpServer = Server & { state: ServerState };
+
+/** `select 1` with a deadline. Returns a generic reason only: driver errors can contain hostnames. */
+export async function checkDb(store: Store, timeoutMs: number): Promise<{ ok: true; latencyMs: number } | { ok: false; error: "timeout" | "unreachable" }> {
+  const started = Date.now();
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    const timeout = new Promise<"timeout">((r) => (timer = setTimeout(() => r("timeout"), timeoutMs)));
+    const res = await Promise.race([store.ping().then(() => "ok" as const), timeout]);
+    if (res === "timeout") {
+      log.warn("health: database ping timed out", { kind: store.kind, timeoutMs });
+      return { ok: false, error: "timeout" };
+    }
+    return { ok: true, latencyMs: Date.now() - started };
+  } catch (err) {
+    log.warn("health: database ping failed", { kind: store.kind, err: err instanceof Error ? err.message : String(err) });
+    return { ok: false, error: "unreachable" };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export function createHttpServer(deps: HttpDeps): HttpServer {
+  const { registry, openai, admin, store, cfg } = deps;
   const startedAt = Date.now();
+  const state: ServerState = { draining: false, inflight: 0 };
 
   const server = createServer(async (req, res) => {
     const url = new URL(req.url ?? "/", "http://localhost");
     const method = req.method ?? "GET";
+    for (const [k, v] of Object.entries(corsHeaders(req.headers.origin, cfg.corsOrigins))) res.setHeader(k, v);
     try {
       if (method === "OPTIONS") {
-        res.writeHead(204, CORS_HEADERS);
+        res.writeHead(204);
         res.end();
         return;
       }
       if (method === "GET" && (url.pathname === "/health" || url.pathname === "/")) {
+        const db = await checkDb(store, cfg.healthDbTimeoutMs);
         const online = registry.online();
-        return sendJson(res, 200, {
-          ok: true,
-          uptimeSec: Math.round((Date.now() - startedAt) / 1000),
-          nodesOnline: online.length,
-          nodesVerified: online.filter((s) => s.verified && !s.quarantined).length,
-          models: registry.listModels().map((m) => m.id),
-        });
+        const ok = db.ok && !state.draining;
+        return sendJson(
+          res,
+          ok ? 200 : 503,
+          {
+            ok,
+            status: state.draining ? "shutting_down" : db.ok ? "ok" : "db_unavailable",
+            uptimeSec: Math.round((Date.now() - startedAt) / 1000),
+            db: { kind: store.kind, ...db },
+            nodesOnline: online.length,
+            nodesVerified: online.filter((s) => s.verified && !s.quarantined).length,
+            models: registry.listModels().map((m) => m.id),
+          },
+          { "Cache-Control": "no-store" },
+        );
       }
       if (method === "GET" && url.pathname === "/v1/models") return openai.models(res);
-      if (method === "POST" && url.pathname === "/v1/chat/completions") return await openai.chatCompletions(req, res);
+      if (method === "POST" && url.pathname === "/v1/chat/completions") {
+        if (state.draining) {
+          throw new HttpError(503, "Orchestrator is restarting, retry in a few seconds", "server_error", "service_unavailable");
+        }
+        state.inflight++;
+        try {
+          return await openai.chatCompletions(req, res);
+        } finally {
+          state.inflight--;
+        }
+      }
       if (await admin.handle(req, res, url)) return;
       throw new HttpError(404, `Unknown route ${method} ${url.pathname}`, "invalid_request_error", "not_found");
     } catch (err) {
       if (err instanceof HttpError) return sendError(res, err.status, err.message, err.type, err.code);
-      log.error("unhandled request error", { path: url.pathname, err: err instanceof Error ? err.stack : String(err) });
+      log.error("unhandled request error", {
+        path: url.pathname,
+        ip: proxyInfo(req, cfg.trustProxy).ip,
+        err: err instanceof Error ? err.stack : String(err),
+      });
       if (!res.headersSent) sendError(res, 500, "Internal server error", "server_error");
       else res.end();
     }
@@ -43,12 +106,13 @@ export function createHttpServer(deps: { registry: Registry; openai: OpenAiApi; 
 
   server.on("upgrade", (req, socket, head) => {
     const { pathname } = new URL(req.url ?? "/", "http://localhost");
-    if (pathname === HOST_WS_PATH) registry.handleUpgrade(req, socket, head);
+    if (pathname === HOST_WS_PATH && !state.draining) registry.handleUpgrade(req, socket, head, proxyInfo(req, cfg.trustProxy).ip);
     else socket.destroy();
   });
   // Long streams must not be cut by Node's default request timeout.
   server.requestTimeout = 0;
   server.headersTimeout = 60_000;
+  // Above Cloudflare's own keep-alive to the origin, so the tunnel never reuses a socket we just closed.
   server.keepAliveTimeout = 65_000;
-  return server;
+  return Object.assign(server, { state });
 }

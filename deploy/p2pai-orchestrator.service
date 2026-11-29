@@ -1,0 +1,64 @@
+# systemd unit for the p2pAI orchestrator (Oracle Cloud Always Free Ubuntu ARM64 VM).
+# Install:  sudo cp /opt/p2pai/deploy/p2pai-orchestrator.service /etc/systemd/system/
+#           sudo systemctl daemon-reload && sudo systemctl enable --now p2pai-orchestrator
+# Logs:     journalctl -u p2pai-orchestrator -f
+# Guide:    deploy/ORACLE_CLOUD.md
+#
+# Configuration lives in /opt/p2pai/.env. The orchestrator loads that file itself at startup
+# (config.ts → process.loadEnvFile), with the same parser as in development (quotes and inline
+# comments OK). It is deliberately not an EnvironmentFile=: systemd's parser keeps inline
+# "# comments" as part of the value, and real environment variables would override the file.
+
+[Unit]
+Description=p2pAI orchestrator (OpenAI-compatible API + host WebSocket registry)
+Documentation=https://github.com/robralbovsky/P2PAI/blob/main/deploy/ORACLE_CLOUD.md
+After=network-online.target
+Wants=network-online.target
+# Never give up restarting (e.g. Supabase paused or unreachable at boot): self-healing by default.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=p2pai
+Group=p2pai
+WorkingDirectory=/opt/p2pai/orchestrator
+Environment=NODE_ENV=production
+Environment=P2P_LOG_JSON=1
+ExecStart=/usr/bin/node --enable-source-maps /opt/p2pai/orchestrator/dist/index.mjs
+Restart=on-failure
+RestartSec=5
+
+# Graceful shutdown: SIGTERM → stop taking work, drain in-flight completions (P2P_SHUTDOWN_GRACE_MS,
+# default 8 s), close host sockets with 1012 so agents reconnect, close the Postgres pool, exit 0.
+KillSignal=SIGTERM
+KillMode=mixed
+TimeoutStopSec=20
+
+# Logs go to journald.
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=p2pai-orchestrator
+
+# Hardening (the service only needs outbound network + read access to /opt/p2pai).
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+RestrictNamespaces=true
+LockPersonality=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+# SQLite mode only (no DATABASE_URL); the leading "-" ignores the path if it does not exist.
+ReadWritePaths=-/opt/p2pai/orchestrator/data
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

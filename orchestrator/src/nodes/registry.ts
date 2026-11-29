@@ -17,7 +17,6 @@ import { newId, newSecret } from "../util/ids";
 import { NodeSession } from "./session";
 
 const HELLO_TIMEOUT_MS = 10_000;
-const PING_INTERVAL_MS = 15_000;
 const TOUCH_DB_EVERY_MS = 60_000;
 
 export class Registry extends EventEmitter {
@@ -29,18 +28,22 @@ export class Registry extends EventEmitter {
   constructor(private readonly store: Store, private readonly cfg: Config) {
     super();
     this.setMaxListeners(0);
-    this.wss.on("connection", (ws) => this.onConnection(ws));
+    this.wss.on("connection", (ws, _req, ip?: string) => this.onConnection(ws, ip));
     this.timers.push(setInterval(() => this.sweep(), 5_000));
-    this.timers.push(setInterval(() => this.pingAll(), PING_INTERVAL_MS));
+    this.timers.push(setInterval(() => this.pingAll(), cfg.wsPingIntervalMs));
   }
 
-  handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer) {
-    this.wss.handleUpgrade(req, socket, head, (ws) => this.wss.emit("connection", ws, req));
+  /** `ip` is the client address after trusted-proxy resolution (CF-Connecting-IP behind the tunnel). */
+  handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer, ip?: string) {
+    this.wss.handleUpgrade(req, socket, head, (ws) => this.wss.emit("connection", ws, req, ip));
   }
 
+  /** 1012 "Service Restart" tells agents this is a planned restart; they reconnect with backoff. */
   stop() {
     for (const t of this.timers) clearInterval(t);
-    for (const s of this.sessions.values()) s.close("orchestrator shutting down");
+    for (const s of this.sessions.values()) s.close("orchestrator restarting", 1012);
+    this.sessions.clear();
+    for (const ws of this.wss.clients) ws.terminate(); // sockets still waiting for hello
     this.wss.close();
   }
 
@@ -154,7 +157,7 @@ export class Registry extends EventEmitter {
 
   // ── Connection lifecycle ──
 
-  private onConnection(ws: WebSocket) {
+  private onConnection(ws: WebSocket, ip?: string) {
     let session: NodeSession | null = null;
     let helloPending = true;
     const helloTimer = setTimeout(() => {
@@ -173,7 +176,7 @@ export class Registry extends EventEmitter {
         if (!helloPending) return;
         helloPending = false;
         clearTimeout(helloTimer);
-        this.onHello(ws, frame)
+        this.onHello(ws, frame, ip)
           .then((s) => {
             session = s;
           })
@@ -253,11 +256,11 @@ export class Registry extends EventEmitter {
     return { nodeId, userId: token.userId, secret };
   }
 
-  private async onHello(ws: WebSocket, hello: HelloFrame): Promise<NodeSession | null> {
+  private async onHello(ws: WebSocket, hello: HelloFrame, ip?: string): Promise<NodeSession | null> {
     const reject = (reason: string, fatal: boolean) => {
       ws.send(JSON.stringify({ type: "rejected", reason, fatal }));
       ws.close(4003, reason.slice(0, 120));
-      log.warn("node rejected", { reason });
+      log.warn("node rejected", { reason, ip });
       return null;
     };
     if (hello.protocolVersion !== PROTOCOL_VERSION) {
@@ -296,6 +299,7 @@ export class Registry extends EventEmitter {
       nodeId: s.id,
       name: s.name,
       userId: s.userId,
+      ip,
       chip: hello.hardware.chip ?? hello.hardware.cpuModel,
       memGB: Math.round(hello.hardware.totalMemBytes / 1024 ** 3),
       models: hello.models.map((m) => m.id),

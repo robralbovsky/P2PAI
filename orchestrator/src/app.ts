@@ -51,6 +51,8 @@ export async function startOrchestrator(cfg: Config, store: Store = createStore(
     registry,
     openai: new OpenAiApi(store, registry, dispatcher, cfg),
     admin: new AdminApi(store, registry, cfg),
+    store,
+    cfg,
   });
   verifier.start();
 
@@ -64,20 +66,41 @@ export async function startOrchestrator(cfg: Config, store: Store = createStore(
     api: `http://localhost:${port}/v1`,
     hostsWs: `ws://localhost:${port}/ws/host`,
     bind: cfg.host,
+    corsOrigins: cfg.corsOrigins.join(","),
+    trustProxy: cfg.trustProxy,
     requireVerified: cfg.requireVerified,
     store: store.kind === "sqlite" ? cfg.dbPath : "postgres (DATABASE_URL)",
   });
 
-  let stopping = false;
-  const stop = async () => {
-    if (stopping) return;
-    stopping = true;
-    verifier.stop();
-    registry.stop();
-    server.closeAllConnections();
-    await new Promise<void>((r) => server.close(() => r()));
-    await store.markAllNodesOffline();
-    await store.close();
-  };
+  if (cfg.corsOrigins.includes("*") && process.env.NODE_ENV === "production") {
+    log.warn("P2P_CORS_ORIGIN is '*'; set it to your web origin(s) in production, e.g. https://your-app.vercel.app");
+  }
+
+  /**
+   * Graceful shutdown (systemd stop/restart): refuse new work, let running completions finish for up
+   * to shutdownGraceMs, then close host sockets (1012 → agents reconnect), HTTP, and the DB pool.
+   */
+  let stopping: Promise<void> | null = null;
+  const stop = () =>
+    (stopping ??= (async () => {
+      server.state.draining = true;
+      verifier.stop();
+      const closed = new Promise<void>((r) => server.close(() => r())); // stop accepting connections
+      server.closeIdleConnections();
+      const deadline = Date.now() + cfg.shutdownGraceMs;
+      if (server.state.inflight) log.info("draining in-flight requests", { inflight: server.state.inflight, graceMs: cfg.shutdownGraceMs });
+      while (server.state.inflight > 0 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 100));
+      if (server.state.inflight) log.warn("grace period over; cutting remaining requests", { inflight: server.state.inflight });
+      registry.stop(); // in-flight jobs fail over → none left → they end with an error event
+      server.closeAllConnections();
+      await closed;
+      try {
+        await store.markAllNodesOffline();
+      } catch (err) {
+        log.warn("could not mark nodes offline during shutdown", { err: String(err) });
+      }
+      await store.close();
+      log.info("orchestrator stopped");
+    })());
   return { server, port, registry, store, stop };
 }

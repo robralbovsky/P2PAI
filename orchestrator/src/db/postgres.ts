@@ -36,14 +36,15 @@ export function pgClient(url: string, opts: { ssl: SslMode; caFile?: string; max
   // sslmode in the URL would override our ssl object; strip it so DATABASE_SSL is authoritative.
   const u = new URL(url);
   u.searchParams.delete("sslmode");
-  const pool = new pg.Pool({ connectionString: u.toString(), ssl, max: opts.max ?? 5, idleTimeoutMillis: 30_000 });
+  const pool = new pg.Pool({ connectionString: u.toString(), ssl, max: opts.max ?? 5, idleTimeoutMillis: 30_000, connectionTimeoutMillis: 10_000 });
+  let ended: Promise<void> | undefined;
   pool.on("error", (err) => console.error("[pg] idle client error", err.message)); // pool reconnects on next query
   return {
     async query(text, params) {
       const r = await pool.query(text, params as unknown[]);
       return { rows: r.rows as Record<string, unknown>[], rowCount: r.rowCount ?? 0 };
     },
-    end: () => pool.end(),
+    end: () => (ended ??= pool.end()), // pg throws on a second end(); shutdown paths may call it twice
   };
 }
 
@@ -80,6 +81,10 @@ export class PostgresStore implements Store {
 
   async close() {
     await this.db.end();
+  }
+
+  async ping() {
+    await this.db.query("select 1");
   }
 
   private async one(sql: string, params: unknown[] = []) {

@@ -76,6 +76,18 @@ Read it before changing anything; update it when a decision changes.
    WS pings detect dead hosts in <35 s; repeated failures put a node in timed cooldown (auto-recovers);
    on boot the orchestrator marks stale state offline/aborted; benchmarks re-run on a schedule and
    when a node's model list changes.
+12. **Production = one bundled file behind a local tunnel.** `npm run build -w orchestrator` bundles the
+    orchestrator + `@p2pai/shared` with esbuild into `orchestrator/dist/index.mjs` (npm deps external), run
+    by systemd with plain `node` (`deploy/p2pai-orchestrator.service`). It binds `127.0.0.1`; cloudflared on the
+    same VM is the only ingress, so forwarded headers are trusted from loopback only (`P2P_TRUST_PROXY`).
+    Keepalive is two-sided (orchestrator and agent each ping every 20 s; Cloudflare cuts idle WS at ~100 s;
+    the agent kills a socket silent for 50 s). SIGTERM drains in-flight completions, closes host sockets
+    with 1012 (agents reconnect fast), then the DB pool. `/health` pings the DB and returns 503 with a
+    generic reason (never driver errors). The app loads `.env` itself; systemd's EnvironmentFile is not used
+    because it keeps inline comments in values.
+13. **Orchestrator URL has one canonical form per audience** (`@p2pai/shared/urls`): buyers get `https://`
+    (`toHttpUrl`), agents get `wss://` (`toWsUrl`). The web derives both from `NEXT_PUBLIC_ORCHESTRATOR_URL`;
+    the agent accepts either. Dashboard snippets are pure functions in `web/lib/snippets.ts` (unit-tested).
 
 ### Request lifecycle
 1. Buyer sends `POST /v1/chat/completions` with `Authorization: Bearer <api key>` (stored as SHA-256).
@@ -150,6 +162,11 @@ from `.env` are seeded as secrets of the user `local-dev`.
 | `P2P_JOIN_TOKEN` / `P2P_DEV_JOIN_TOKEN` | — | Dev join token seeded on boot; the agent also reads `P2P_JOIN_TOKEN` |
 | `P2P_DEV_USER_ID` | `local-dev` (SQLite only) | Owner of seeded dev secrets; on Postgres must be a real auth user id, else nothing is seeded |
 | `P2P_ADMIN_TOKEN` | — | Protects `/admin/*` |
+| `P2P_CORS_ORIGIN` | `*` | Comma-separated browser origins allowed by CORS (set to the Vercel URL in prod) |
+| `P2P_TRUST_PROXY` | `loopback` | Honour `X-Forwarded-*` / `CF-Connecting-IP`: `loopback` (only from 127.0.0.1/::1), `true`, `false` |
+| `P2P_WS_PING_INTERVAL_MS` | `20000` | Orchestrator → host WS ping (must stay well under Cloudflare's ~100 s idle cutoff) |
+| `P2P_SHUTDOWN_GRACE_MS` | `8000` | SIGTERM: how long in-flight completions may finish |
+| `P2P_HEALTH_DB_TIMEOUT_MS` | `2000` | `/health` → 503 if the DB ping is slower |
 | `P2P_REQUIRE_VERIFIED` | `true` | Only route to nodes that passed a benchmark |
 | `P2P_MAX_ATTEMPTS` | `3` | Attempts per request (failover) |
 | `P2P_FIRST_TOKEN_TIMEOUT_MS` | `120000` | Allows cold model load |
@@ -183,7 +200,11 @@ balance enforcement, daily ledger roll-ups (free-tier DB size), canonical model 
 (`llama3.2:3b` ≙ `mlx-community/Llama-3.2-3B-Instruct-4bit`), node rename/remove from the dashboard.
 
 ### Phase 3 — Production deploy & automated Stripe payouts
-- Orchestrator on Oracle Always Free VM + Cloudflare Tunnel (`wss://`), systemd/pm2 supervision.
+- ✅ Deploy prep: orchestrator bundle + systemd unit + `deploy/ORACLE_CLOUD.md` (Oracle Always Free ARM VM,
+  Cloudflare quick/named tunnel), two-sided WS keepalive, CORS allow-list, trusted proxy headers, graceful
+  SIGTERM drain, DB-aware `/health`; web Vercel-ready (Root Directory `web`, `web/vercel.json`), `https→wss`
+  in the host setup command, Windows `cmd` curl snippet.
+- Next: actually deploy (VM + tunnel + Vercel), then the items below. Deferred Phase 2 items come first.
 - Web on Vercel Hobby. Stripe Checkout for buyer credits; Stripe Connect Express onboarding for hosts;
   scheduled payout job from the ledger (min payout threshold, holdback for fraud window).
 - Signed agent releases (single binary, macOS launchd plist for auto-start), auto-update channel.
@@ -206,6 +227,7 @@ npm run agent -- --backend ollama   # or mlx (openai-compat), or mock
 npm run web          # http://localhost:3000
 npm run typecheck && npm test
 npm run build        # all workspaces
+npm run build -w orchestrator && npm run start:prod -w orchestrator   # production bundle (what systemd runs)
 npm run key:create -w orchestrator -- <userId> [label]     # mint a buyer key (headless)
 npm run token:create -w orchestrator -- <userId> [label]   # mint a join token (headless)
 ```

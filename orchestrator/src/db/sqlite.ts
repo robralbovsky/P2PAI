@@ -163,7 +163,11 @@ export class SqliteStore implements Store {
   }
 
   async close() {
-    this.db.close();
+    if (this.db.isOpen) this.db.close();
+  }
+
+  async ping() {
+    this.db.prepare("select 1").get();
   }
 
   private get(sql: string, ...args: unknown[]): Row | undefined {

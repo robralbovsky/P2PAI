@@ -65,3 +65,32 @@ export function AutoRefresh({ ms = 10_000 }: { ms?: number }) {
   }, [ms, router]);
   return null;
 }
+
+/** Tabbed code snippets (e.g. macOS/Linux vs Windows cmd). First tab is the default. */
+export function SnippetTabs({ tabs }: { tabs: { label: string; code: string; hint?: string }[] }) {
+  const [active, setActive] = useState(0);
+  const tab = tabs[active] ?? tabs[0];
+  if (!tab) return null;
+  return (
+    <div>
+      <div role="tablist" className="mb-2 flex flex-wrap gap-1">
+        {tabs.map((t, i) => (
+          <button
+            key={t.label}
+            type="button"
+            role="tab"
+            aria-selected={i === active}
+            onClick={() => setActive(i)}
+            className={`rounded-md px-3 py-1.5 text-xs font-medium transition ${
+              i === active ? "bg-zinc-800 text-zinc-100" : "text-zinc-500 hover:bg-zinc-900 hover:text-zinc-300"
+            }`}
+          >
+            {t.label}
+          </button>
+        ))}
+      </div>
+      <CodeBlock code={tab.code} />
+      {tab.hint ? <p className="mt-2 text-xs text-zinc-500">{tab.hint}</p> : null}
+    </div>
+  );
+}

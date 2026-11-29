@@ -7,7 +7,7 @@ import { existsSync } from "node:fs";
 import os from "node:os";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { HOST_WS_PATH } from "@p2pai/shared";
+import { HOST_WS_PATH, toWsUrl } from "@p2pai/shared";
 import { HostAgent, AGENT_VERSION } from "./agent";
 import { MockBackend } from "./backends/mock";
 import { OllamaBackend } from "./backends/ollama";
@@ -68,10 +68,9 @@ if (values.help) {
   process.exit(0);
 }
 
+/** Accepts http(s):// (as shown on the dashboard), ws(s):// or a bare host:port; adds /ws/host. */
 function normalizeUrl(input: string): string {
-  const u = new URL(input.includes("://") ? input : `ws://${input}`);
-  if (u.protocol === "http:") u.protocol = "ws:";
-  if (u.protocol === "https:") u.protocol = "wss:";
+  const u = new URL(toWsUrl(input));
   if (u.pathname === "/" || u.pathname === "") u.pathname = HOST_WS_PATH;
   return u.toString().replace(/\/$/, "");
 }

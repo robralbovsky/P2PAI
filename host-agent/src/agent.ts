@@ -35,6 +35,13 @@ const AVAILABILITY_POLL_MS = 15_000;
 const MODELS_POLL_MS = 60_000;
 const MAX_BACKOFF_MS = 60_000;
 const FATAL_BACKOFF_MS = 5 * 60_000;
+/**
+ * Client-side keepalive. Cloudflare Tunnel drops WebSockets idle for ~100 s, and a tunnel/NAT restart
+ * can leave a half-open socket that never emits "close". We ping every 20 s and treat 50 s without
+ * any inbound traffic (pong, ping or frame) as dead → terminate → normal reconnect with backoff.
+ */
+export const WS_PING_INTERVAL_MS = 20_000;
+export const WS_DEAD_AFTER_MS = 50_000;
 
 export class HostAgent {
   private ws: WebSocket | null = null;
@@ -49,6 +56,7 @@ export class HostAgent {
   private timers: NodeJS.Timeout[] = [];
   private statusTimer: NodeJS.Timeout | undefined;
   private reconnectTimer: NodeJS.Timeout | undefined;
+  private keepaliveTimer: NodeJS.Timeout | undefined;
   private backendHealthy: boolean | null = null;
 
   constructor(private readonly opts: AgentOptions) {}
@@ -71,6 +79,7 @@ export class HostAgent {
     for (const t of this.timers) clearInterval(t);
     clearInterval(this.statusTimer);
     clearTimeout(this.reconnectTimer);
+    clearInterval(this.keepaliveTimer);
     for (const c of this.jobs.values()) c.abort();
     this.ws?.close(1000, "agent stopped");
   }
@@ -139,8 +148,23 @@ export class HostAgent {
     log.info("connecting", { url: this.opts.url, nodeId: identity?.nodeId ?? "(new enrollment)" });
     const ws = new WebSocket(this.opts.url, { handshakeTimeout: 10_000, maxPayload: 8 * 1024 * 1024 });
     this.ws = ws;
+    let lastInbound = Date.now();
+    const alive = () => (lastInbound = Date.now());
+    ws.on("pong", alive);
+    ws.on("ping", alive); // ws auto-replies with pong
+    clearInterval(this.keepaliveTimer);
+    this.keepaliveTimer = setInterval(() => {
+      if (ws.readyState !== WebSocket.OPEN) return;
+      if (Date.now() - lastInbound > WS_DEAD_AFTER_MS) {
+        log.warn("connection silent; assuming tunnel/network dropped it", { silentMs: Date.now() - lastInbound });
+        ws.terminate(); // emits "close" → reconnect path below
+        return;
+      }
+      ws.ping();
+    }, WS_PING_INTERVAL_MS);
 
     ws.on("open", () => {
+      alive();
       this.send({
         type: "hello",
         protocolVersion: PROTOCOL_VERSION,
@@ -156,6 +180,7 @@ export class HostAgent {
     });
 
     ws.on("message", (raw) => {
+      alive();
       const frame = parseFrame(OrchestratorFrame, raw.toString());
       if (!frame) return log.warn("dropping invalid frame from orchestrator");
       switch (frame.type) {
@@ -188,9 +213,12 @@ export class HostAgent {
       if (this.ws !== ws) return;
       this.nodeId = null;
       clearInterval(this.statusTimer);
+      clearInterval(this.keepaliveTimer);
       // The orchestrator has already failed these over; stop burning compute on them.
       for (const c of this.jobs.values()) c.abort();
       if (this.stopped) return;
+      // 1012 = orchestrator restarting (systemd), 1001 = going away: come back fast, it'll be up in seconds.
+      if (code === 1012 || code === 1001) this.backoffMs = Math.min(this.backoffMs, 2000);
       const delay = this.nextBackoffOverride ?? this.backoffMs * (0.7 + Math.random() * 0.6);
       this.nextBackoffOverride = null;
       this.backoffMs = Math.min(this.backoffMs * 2, MAX_BACKOFF_MS);

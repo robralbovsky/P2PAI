@@ -1,9 +1,10 @@
 // Buyer API Key Dashboard: keys, network models, recent requests and spend, curl playground.
 import { formatUsd } from "@p2pai/shared/pricing";
-import { AutoRefresh, CodeBlock, SubmitButton } from "@/components/client";
+import { AutoRefresh, SnippetTabs, SubmitButton } from "@/components/client";
 import { Badge, Card, Empty, Notice, SectionTitle, Stat, fmtInt, td, th, timeAgo } from "@/components/ui";
 import { ORCHESTRATOR_URL } from "@/lib/env";
 import { getModels } from "@/lib/orchestrator";
+import { curlUnix, curlWindowsCmd, pythonSdk } from "@/lib/snippets";
 import { requireUser } from "@/lib/supabase/server";
 import { revokeApiKey } from "./actions";
 import { CreateKeyPanel } from "./create-key-panel";
@@ -60,26 +61,15 @@ export default async function BuyerDashboard() {
   const activeKeys = keys.filter((k) => !k.revoked_at).length;
   const sampleModel = models?.find((m) => (m.p2p?.available_hosts ?? 1) > 0)?.id ?? models?.[0]?.id ?? "llama3.2:3b";
 
-  const curl = `curl ${ORCHESTRATOR_URL}/v1/chat/completions \\
-  -H "Authorization: Bearer $P2P_API_KEY" \\
-  -H "Content-Type: application/json" \\
-  -d '{
-    "model": "${sampleModel}",
-    "stream": true,
-    "stream_options": {"include_usage": true},
-    "messages": [{"role": "user", "content": "Explain P2P inference in one sentence."}]
-  }'`;
-  const sdk = `import os
-from openai import OpenAI
-
-client = OpenAI(base_url="${ORCHESTRATOR_URL}/v1", api_key=os.environ["P2P_API_KEY"])
-stream = client.chat.completions.create(
-    model="${sampleModel}",
-    messages=[{"role": "user", "content": "Hello!"}],
-    stream=True,
-)
-for chunk in stream:
-    print(chunk.choices[0].delta.content or "", end="")`;
+  const tabs = [
+    { label: "macOS / Linux", code: curlUnix(ORCHESTRATOR_URL, sampleModel) },
+    {
+      label: "Windows (cmd)",
+      code: curlWindowsCmd(ORCHESTRATOR_URL, sampleModel),
+      hint: "Paste into Command Prompt. In PowerShell, run `cmd` first (PowerShell mangles the escaped quotes).",
+    },
+    { label: "Python (openai SDK)", code: pythonSdk(ORCHESTRATOR_URL, sampleModel), hint: "pip install openai, then set P2P_API_KEY." },
+  ];
 
   return (
     <div className="space-y-10">
@@ -169,9 +159,8 @@ for chunk in stream:
           </Card>
         </div>
         <div className="space-y-4 lg:col-span-2">
-          <SectionTitle title="Playground" subtitle="Set P2P_API_KEY to one of your keys, then paste." />
-          <CodeBlock code={curl} />
-          <CodeBlock code={sdk} />
+          <SectionTitle title="Playground" subtitle="Put one of your keys in P2P_API_KEY, then paste. Pick your OS: cmd needs different quoting." />
+          <SnippetTabs tabs={tabs} />
         </div>
       </section>
 
