@@ -6,6 +6,8 @@
 export const MICROCENTS_PER_USD = 100_000_000;
 /** Share of the buyer price paid to the host that did the work. */
 export const HOST_PAYOUT_SHARE = 0.8;
+/** Free credits every new account starts with ($1.00). Granted by supabase/migrations/003_starter_credits.sql. */
+export const STARTER_CREDIT_MICROCENTS = 100_000_000;
 
 export interface PriceTier {
   name: "small" | "medium" | "large";

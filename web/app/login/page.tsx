@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { STARTER_CREDIT_MICROCENTS, formatUsd } from "@p2pai/shared/pricing";
 import { Notice } from "@/components/ui";
 import { SUPABASE_CONFIGURED } from "@/lib/env";
 import { AuthForm } from "./auth-form";
@@ -11,6 +12,12 @@ export default async function LoginPage({ searchParams }: { searchParams: Promis
     <div className="mx-auto max-w-sm py-10">
       <h1 className="text-2xl font-semibold tracking-tight">{mode === "signup" ? "Create your account" : "Sign in"}</h1>
       <p className="mt-1 text-sm text-zinc-500">One account for both sides: earn as a host, build as a buyer.</p>
+      {mode === "signup" ? (
+        <p className="mt-3 rounded-md border border-emerald-900/60 bg-emerald-950/40 px-3 py-2 text-sm text-emerald-300">
+          New accounts include <b className="font-semibold">{formatUsd(STARTER_CREDIT_MICROCENTS)} in free starter credits</b> to test the
+          API right away. No card needed.
+        </p>
+      ) : null}
       <div className="mt-6 space-y-4">
         {!SUPABASE_CONFIGURED ? (
           <Notice>

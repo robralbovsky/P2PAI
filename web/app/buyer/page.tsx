@@ -1,6 +1,6 @@
 // Buyer API Key Dashboard: credit balance + Stripe credit packs, keys, network models, recent requests
 // and spend, curl playground.
-import { formatUsd } from "@p2pai/shared/pricing";
+import { STARTER_CREDIT_MICROCENTS, formatUsd } from "@p2pai/shared/pricing";
 import { AutoRefresh, SnippetTabs, SubmitButton } from "@/components/client";
 import { Badge, Card, Empty, Notice, SectionTitle, Stat, fmtInt, td, th, timeAgo } from "@/components/ui";
 import { ORCHESTRATOR_URL } from "@/lib/env";
@@ -94,6 +94,13 @@ export default async function BuyerDashboard({ searchParams }: { searchParams: P
         <Notice tone="amber">Checkout cancelled. You were not charged.</Notice>
       ) : null}
 
+      {keys.length === 0 && recent.length === 0 && !error ? (
+        <Notice tone="green">
+          Welcome! Your account includes {formatUsd(STARTER_CREDIT_MICROCENTS)} in free starter credits. Create an API key below and send
+          your first request with the snippet further down.
+        </Notice>
+      ) : null}
+
       {error ? <Notice tone="red">Could not load your data: {error.message}. Has supabase/migrations/001_init.sql been applied?</Notice> : null}
       {balanceRes.error ? (
         <Notice tone="red">Could not load your credit balance: {balanceRes.error.message}. Has supabase/migrations/002_stripe_credits.sql been applied?</Notice>
@@ -118,7 +125,7 @@ export default async function BuyerDashboard({ searchParams }: { searchParams: P
           <CreateKeyPanel />
           <Card className="overflow-x-auto">
             {keys.length === 0 ? (
-              <Empty>No keys yet.</Empty>
+              <Empty>No keys yet. Create one to start spending your free starter credits.</Empty>
             ) : (
               <table className="w-full">
                 <thead className="border-b border-zinc-800">

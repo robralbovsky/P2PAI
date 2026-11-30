@@ -3,6 +3,7 @@
 import { after, before, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import type { PGlite } from "@electric-sql/pglite";
+import { STARTER_CREDIT_MICROCENTS as STARTER } from "@p2pai/shared/pricing";
 import { applyMigrations, asServiceRole, asUser, createUsers, startPglite } from "./pglite";
 
 const ALICE = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"; // host
@@ -145,7 +146,7 @@ describe("Stripe credits (002_stripe_credits.sql)", () => {
       assert.equal(await credit("cs_test_1", BOB, 500), false, "same session again (webhook retry)");
       assert.equal(await credit("cs_test_2", BOB, 1000), true);
     });
-    assert.equal(await balance(BOB), 1500 * 1_000_000); // $15.00 = 1.5e9 µ¢
+    assert.equal(await balance(BOB), STARTER + 1500 * 1_000_000); // $1 starter + $15.00 = 1.6e9 µ¢
     assert.equal((await q("select count(*)::int as n from stripe_payments")).rows[0]!.n, 2);
   });
 
@@ -154,7 +155,7 @@ describe("Stripe credits (002_stripe_credits.sql)", () => {
       const results = await Promise.all([credit("cs_test_race", ALICE, 500), credit("cs_test_race", ALICE, 500)]);
       assert.deepEqual(results.sort(), [false, true]);
     });
-    assert.equal(await balance(ALICE), 500 * 1_000_000);
+    assert.equal(await balance(ALICE), STARTER + 500 * 1_000_000);
   });
 
   it("rejects bad amounts without recording the payment", async () => {
@@ -188,14 +189,56 @@ describe("Stripe credits (002_stripe_credits.sql)", () => {
       await assert.rejects(q("insert into stripe_payments (stripe_session_id, user_id, amount_cents) values ('cs_x', $1, 99999)", [BOB]), /permission denied/);
       await assert.rejects(q("insert into credit_balances (user_id, balance_microcents) values ($1, 1)", [BOB]), /permission denied/);
     });
-    assert.equal(await balance(BOB), 1500 * 1_000_000);
+    assert.equal(await balance(BOB), STARTER + 1500 * 1_000_000);
   });
 
   it("migrations can be re-run without losing balances or reopening access", async () => {
     await applyMigrations(db);
-    assert.equal(await balance(BOB), 1500 * 1_000_000);
+    assert.equal(await balance(BOB), STARTER + 1500 * 1_000_000);
     await asUser(db, BOB, async () => {
       await assert.rejects(credit("cs_fake_2", BOB, 1000), /permission denied/);
     });
+  });
+});
+
+describe("Starter credits (003_starter_credits.sql)", () => {
+  let db: PGlite;
+  const q = (sql: string, params: unknown[] = []) => db.query<Record<string, unknown>>(sql, params);
+  const balance = async (user: string) =>
+    (await q("select balance_microcents from credit_balances where user_id = $1", [user])).rows.map((r) => Number(r.balance_microcents));
+  const CAROL = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+
+  before(async () => {
+    ({ db } = await startPglite());
+    await createUsers(db, [ALICE, BOB]);
+  });
+  after(() => db.close());
+
+  it("every new auth user starts with exactly $1.00 (matches STARTER_CREDIT_MICROCENTS)", async () => {
+    assert.equal(STARTER, 100_000_000);
+    assert.deepEqual(await balance(ALICE), [STARTER]);
+    assert.deepEqual(await balance(BOB), [STARTER]);
+  });
+
+  it("the new user can read the balance under RLS straight after signup", async () => {
+    await asUser(db, BOB, async () => {
+      const { rows } = await q("select user_id, balance_microcents from credit_balances");
+      assert.deepEqual(rows.map((r) => [r.user_id, Number(r.balance_microcents)]), [[BOB, STARTER]]);
+    });
+  });
+
+  it("re-running migrations neither re-grants nor resets balances", async () => {
+    await asServiceRole(db, () => q("select public.credit_user_from_stripe('cs_test_s1', $1, 500)", [BOB]));
+    await q("update credit_balances set balance_microcents = 0 where user_id = $1", [ALICE]); // spent it
+    await applyMigrations(db);
+    assert.deepEqual(await balance(ALICE), [0]);
+    assert.deepEqual(await balance(BOB), [STARTER + 500 * 1_000_000]);
+  });
+
+  it("a later signup gets its own $1.00, and deleting the account removes it", async () => {
+    await createUsers(db, [CAROL]);
+    assert.deepEqual(await balance(CAROL), [STARTER]);
+    await q("delete from auth.users where id = $1", [CAROL]);
+    assert.deepEqual(await balance(CAROL), []);
   });
 });

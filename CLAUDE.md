@@ -36,7 +36,7 @@ Read it before changing anything; update it when a decision changes.
 | `host-agent/`   | CLI run by hosts. Detects hardware, connects **outbound** over WebSocket (no open ports, NAT-safe), reports idle status, runs inference against a local backend. |
 | `web/`          | Next.js 16 + Tailwind 4 + Supabase Auth. Landing, Host dashboard, Buyer dashboard. Reads/writes Supabase directly under RLS. The service-role key is used only by the Stripe webhook (`lib/supabase/admin.ts`). |
 | `shared/`       | Wire protocol (zod), key/token generation + hashing (`@p2pai/shared/keys`, server-only), pricing (`@p2pai/shared/pricing`). One source of truth for every workspace. |
-| `supabase/migrations/` | Postgres schema + RLS, numbered and idempotent (`001_init.sql`, `002_stripe_credits.sql`), pasted into the Supabase SQL editor in order; the orchestrator never runs DDL. Tests apply every file. |
+| `supabase/migrations/` | Postgres schema + RLS, numbered and idempotent (`001_init.sql`, `002_stripe_credits.sql`, `003_starter_credits.sql`), pasted into the Supabase SQL editor in order; the orchestrator never runs DDL. Tests apply every file. |
 
 ### Key decisions (and why)
 1. **TypeScript everywhere (Node ≥ 22.13).** One language, one toolchain, shared protocol types.
@@ -95,7 +95,8 @@ Read it before changing anything; update it when a decision changes.
     is a known pack and ≤ `amount_total` (`web/lib/stripe-credit.ts`), and calls `credit_user_from_stripe()` with the
     service role. That function is `security definer`, executable by `service_role` only, and idempotent on the
     Checkout Session id (`stripe_payments` PK), so webhook retries never double-credit. Balances are micro-cents in
-    `credit_balances`.
+    `credit_balances`. The only other credit is the one-time $1.00 starter grant (`STARTER_CREDIT_MICROCENTS`), written by
+    `handle_new_user()` (`003_starter_credits.sql`) in the same transaction as the `auth.users` insert.
 
 ### Request lifecycle
 1. Buyer sends `POST /v1/chat/completions` with `Authorization: Bearer <api key>` (stored as SHA-256).
