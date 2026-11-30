@@ -235,6 +235,7 @@ from `.env` are seeded as secrets of the user `local-dev`.
 | `P2P_ORCHESTRATOR_URL` | `ws://localhost:8787` | Agent: where to connect |
 | `NEXT_PUBLIC_SUPABASE_URL` / `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` | — | `web/.env.local`; anon key also accepted as `NEXT_PUBLIC_SUPABASE_ANON_KEY` |
 | `NEXT_PUBLIC_ORCHESTRATOR_URL` | `http://localhost:8787` | `web/.env.local`; shown in curl and host setup commands |
+| `NEXT_PUBLIC_SITE_URL` | `https://vramgrid.com` | `web/.env.local`; `metadataBase`: absolute URLs for the Open Graph / Twitter cards (`app/**/opengraph-image.tsx`, `lib/og-card.tsx`) and icons |
 | `NEXT_PUBLIC_HOST_CONTACT_URL` | — | `https://` (Discord invite, booking link) or `mailto:`; the "hands-on setup help" button on `/host`. Unset = no button |
 | `STRIPE_SECRET_KEY` / `STRIPE_WEBHOOK_SECRET` | — | Web (server-only): create Checkout Sessions / verify webhook signatures |
 | `STRIPE_PRICE_5` / `_10` / `_25` / `_50` / `_100` | — | Web (server-only): Stripe Price ids for the one-time credit packs; unset = pack not offered |

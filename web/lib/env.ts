@@ -23,6 +23,17 @@ export const HOST_CONTACT_URL = /^(https:|mailto:)/.test(process.env.NEXT_PUBLIC
   ? process.env.NEXT_PUBLIC_HOST_CONTACT_URL!
   : null;
 /**
+ * Canonical public origin of the web app. `metadataBase` resolves Open Graph / Twitter image URLs
+ * against it, and link crawlers need absolute production URLs (Vercel previews included).
+ */
+export const SITE_URL: URL = (() => {
+  try {
+    return new URL(process.env.NEXT_PUBLIC_SITE_URL || "https://vramgrid.com");
+  } catch {
+    return new URL("https://vramgrid.com");
+  }
+})();
+/**
  * Public API base for marketing surfaces (landing snippets, live grid status): the configured
  * orchestrator if NEXT_PUBLIC_ORCHESTRATOR_URL is set, otherwise the production endpoint.
  */

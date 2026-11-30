@@ -1,12 +1,23 @@
 import type { Metadata } from "next";
 import Link from "next/link";
+import { SITE_URL } from "@/lib/env";
 import { currentUser } from "@/lib/supabase/server";
 import { signOut } from "./auth/actions";
 import "./globals.css";
 
+const TITLE = "VRAMGrid — peer-to-peer AI inference on community GPUs";
+const DESCRIPTION =
+  "OpenAI-compatible LLM inference served by verified community GPUs and Apple Silicon Macs. Prepaid credits for developers, revenue share for GPU hosts.";
+
+// Images come from opengraph-image.tsx / twitter-image.tsx next to each page; metadataBase makes their
+// URLs absolute. A page that sets its own openGraph/twitter replaces these objects wholesale (no deep merge).
 export const metadata: Metadata = {
-  title: "VRAMGrid — peer-to-peer AI inference on community GPUs",
-  description: "OpenAI-compatible LLM inference served by verified community GPUs and Apple Silicon Macs. Prepaid credits for developers, revenue share for GPU hosts.",
+  metadataBase: SITE_URL,
+  title: TITLE,
+  description: DESCRIPTION,
+  applicationName: "VRAMGrid",
+  openGraph: { type: "website", siteName: "VRAMGrid", locale: "en_US", title: TITLE, description: DESCRIPTION },
+  twitter: { card: "summary_large_image", title: TITLE, description: DESCRIPTION },
 };
 
 export default async function RootLayout({ children }: { children: React.ReactNode }) {

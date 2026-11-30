@@ -1,7 +1,8 @@
 // /host. Signed out: public setup guide, security FAQ and founding-host beta, so a GPU owner can
 // check what the agent does before creating an account. Signed in: the Host Earnings Dashboard
 // (enroll machines, watch them live, tokens served, earnings) with the same guide built in.
-import { HOST_CREDIT_BONUS, MIN_CASH_PAYOUT_MICROCENTS, formatUsd } from "@p2pai/shared/pricing";
+import type { Metadata } from "next";
+import { FOUNDING_HOST_SLOTS, HOST_CREDIT_BONUS, MIN_CASH_PAYOUT_MICROCENTS, formatUsd } from "@p2pai/shared/pricing";
 import { AutoRefresh, SubmitButton } from "@/components/client";
 import { GridStatusPill } from "@/components/grid-status";
 import { Badge, Card, Empty, Notice, SectionTitle, Stat, fmtInt, td, th, timeAgo } from "@/components/ui";
@@ -12,7 +13,14 @@ import { FoundingHostBeta, SecurityFaq, SetupGuide } from "./host-info";
 import { JoinTokenPanel } from "./join-token-panel";
 
 export const dynamic = "force-dynamic";
-export const metadata = { title: "Host · VRAMGrid" };
+const SHARE_TITLE = "Founding Host Beta: 0% platform fees · VRAMGrid";
+const SHARE_DESCRIPTION = `The first ${FOUNDING_HOST_SLOTS} hosts keep 100% of what buyers pay. Earn credits on idle GPUs and Macs with one outbound-only agent next to Ollama, MLX or LM Studio.`;
+export const metadata: Metadata = {
+  title: "Host · VRAMGrid",
+  description: SHARE_DESCRIPTION,
+  openGraph: { type: "website", siteName: "VRAMGrid", locale: "en_US", url: "/host", title: SHARE_TITLE, description: SHARE_DESCRIPTION },
+  twitter: { card: "summary_large_image", title: SHARE_TITLE, description: SHARE_DESCRIPTION },
+};
 
 interface NodeRow {
   id: string;

@@ -34,7 +34,9 @@ export async function proxy(request: NextRequest) {
 }
 
 export const config = {
-  // No session needed (and no Set-Cookie, so the CDN can cache the public /api/grid and /api/founding-slots):
-  // skip the Supabase round-trip.
-  matcher: ["/((?!_next/static|_next/image|favicon.ico|api/stripe/webhook|api/grid|api/founding-slots|.*\\.(?:svg|png|jpg|jpeg|gif|webp)$).*)"],
+  // No session needed (and no Set-Cookie, so the CDN can cache the public /api/grid and /api/founding-slots,
+  // and link-preview crawlers get social cards and icons without a Supabase round-trip): skip the proxy.
+  matcher: [
+    "/((?!_next/static|_next/image|favicon.ico|api/stripe/webhook|api/grid|api/founding-slots|(?:.*/)?(?:opengraph-image|twitter-image|apple-icon)|.*\\.(?:svg|png|jpg|jpeg|gif|webp)$).*)",
+  ],
 };
