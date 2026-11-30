@@ -13,8 +13,11 @@ import type {
   BatchStatus,
   CreditBalance,
   BenchmarkInput,
+  FoundingHostRecord,
+  HostPayoutTotals,
   JoinTokenRecord,
   LedgerSummaryRow,
+  LedgerWindow,
   NodeEventType,
   NodeRecord,
   RequestRecord,
@@ -632,6 +635,42 @@ export class SqliteStore implements Store {
       payoutMicrocents: Number(r.payout),
       benchmarkJobs: Number(r.bench_jobs),
       lastEntryAt: str(r.last_at),
+    }));
+  }
+
+  // ── Founding Host Beta ──
+  async listFoundingHosts(limit: number): Promise<FoundingHostRecord[]> {
+    return this.all(
+      `SELECT n.user_id, MIN(b.created_at) AS claimed_at
+       FROM benchmarks b JOIN nodes n ON n.id = b.node_id
+       WHERE b.passed = 1 AND n.quarantined = 0 AND n.user_id IS NOT NULL
+       GROUP BY n.user_id ORDER BY claimed_at, n.user_id LIMIT ?`,
+      Math.max(0, Math.floor(limit)),
+    ).map((r) => ({ userId: String(r.user_id), claimedAt: String(r.claimed_at) }));
+  }
+  async hostPayoutTotals(userIds: string[], window: LedgerWindow): Promise<HostPayoutTotals[]> {
+    if (userIds.length === 0) return [];
+    // created_at is ISO text written by now(); normalize the bounds so text comparison is time order.
+    const since = window.since === null ? null : new Date(window.since).toISOString();
+    const until = window.until === null ? null : new Date(window.until).toISOString();
+    return this.all(
+      `SELECT l.host_user_id,
+         COUNT(*) AS paid_attempts,
+         SUM(CASE WHEN r.model GLOB '?*:trusted' THEN l.payout_microcents ELSE 0 END) AS trusted_payout,
+         SUM(CASE WHEN r.model GLOB '?*:trusted' THEN 0 ELSE l.payout_microcents END) AS standard_payout,
+         SUM(CASE WHEN r.id IS NULL THEN 1 ELSE 0 END) AS unknown_route
+       FROM usage_ledger l LEFT JOIN requests r ON r.id = l.request_id
+       WHERE l.kind = 'inference' AND l.payout_microcents > 0
+         AND l.host_user_id IN (${userIds.map(() => "?").join(", ")})
+         AND (? IS NULL OR l.created_at >= ?) AND (? IS NULL OR l.created_at < ?)
+       GROUP BY l.host_user_id ORDER BY l.host_user_id`,
+      ...userIds, since, since, until, until,
+    ).map((r) => ({
+      userId: String(r.host_user_id),
+      paidAttempts: Number(r.paid_attempts),
+      standardPayoutMicrocents: Number(r.standard_payout),
+      trustedPayoutMicrocents: Number(r.trusted_payout),
+      unknownRoutePaidAttempts: Number(r.unknown_route),
     }));
   }
 }

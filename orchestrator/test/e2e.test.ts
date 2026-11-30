@@ -159,6 +159,14 @@ describe("p2pai end-to-end", () => {
     assert.ok(body.data.some((m: any) => m.id === "mock-echo" && m.object === "model"));
   });
 
+  it("serves the founding host count publicly, and nothing else about the hosts", async () => {
+    const res = await fetch(`${base}/network/founding-hosts`);
+    assert.equal(res.status, 200);
+    assert.match(res.headers.get("cache-control") ?? "", /max-age=30/);
+    const body: any = await res.json();
+    assert.deepEqual(body, { slots: 15, claimed: 1 }, "node-a's owner holds the only slot so far");
+  });
+
   it("rejects missing and invalid API keys with OpenAI error shape", async () => {
     for (const key of [null, "sk-wrong"]) {
       const res = await chat({ model: "mock-echo", messages: [{ role: "user", content: "hi" }] }, key);

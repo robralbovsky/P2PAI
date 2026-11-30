@@ -8,6 +8,7 @@ import { HOST_WS_PATH, PROTOCOL_VERSION } from "@p2pai/shared";
 import { toHttpUrl, toWsUrl } from "@p2pai/shared/urls";
 import { corsHeaders, parseCorsOrigins, proxyInfo } from "../src/api/http-util";
 import { SqliteStore } from "../src/db/sqlite";
+import { parseFoundingSlots } from "../../web/lib/founding";
 import { parseGridStatus } from "../../web/lib/grid";
 import { curlUnix, curlWindowsCmd, hostSetupSteps, nodeSdk } from "../../web/lib/snippets";
 
@@ -143,6 +144,16 @@ describe("landing page", () => {
     assert.equal(degraded.ok, false);
     for (const bad of [null, "<html>", { ok: "yes" }, { ok: true, nodesOnline: -1, nodesVerified: 0, models: [] }]) {
       assert.equal(parseGridStatus(bad, now).reachable, false);
+    }
+  });
+
+  it("founding slots counter keeps only { slots, claimed } and survives bad bodies", () => {
+    assert.deepEqual(parseFoundingSlots({ slots: 15, claimed: 4 }), { slots: 15, claimed: 4 });
+    // Anything extra a future orchestrator might send is dropped, never rendered.
+    assert.deepEqual(parseFoundingSlots({ slots: 15, claimed: 4, hosts: [{ userId: "x" }] }), { slots: 15, claimed: 4 });
+    assert.deepEqual(parseFoundingSlots({ slots: 15, claimed: 99 }), { slots: 15, claimed: 15 }, "never more than the slots");
+    for (const bad of [null, "<html>", { slots: 0, claimed: 0 }, { slots: 15, claimed: -1 }, { slots: 15 }, { slots: "15", claimed: 1 }, { slots: 15, claimed: 1.5 }]) {
+      assert.equal(parseFoundingSlots(bad), null);
     }
   });
 });

@@ -4,13 +4,11 @@
 //   shared/src/protocol.ts, orchestrator/src/nodes/{verifier,hardware-profiles}.ts, shared/src/pricing.ts.
 import Link from "next/link";
 import type { ReactNode } from "react";
-import { HOST_CREDIT_BONUS, HOST_PAYOUT_SHARE, MIN_CASH_PAYOUT_MICROCENTS, formatUsd } from "@p2pai/shared/pricing";
+import { FOUNDING_HOST_SLOTS, HOST_CREDIT_BONUS, HOST_PAYOUT_SHARE, MIN_CASH_PAYOUT_MICROCENTS, formatUsd } from "@p2pai/shared/pricing";
 import { CodeBlock } from "@/components/client";
 import { Card, SectionTitle } from "@/components/ui";
 import { hostSetupSteps } from "@/lib/snippets";
-
-/** Founding Host Beta: number of slots. The perk is a business commitment, not enforced in code. */
-export const FOUNDING_HOST_SLOTS = 15;
+import { FoundingSlotsMeter } from "./founding-slots";
 
 const HOST_PCT = Math.round(HOST_PAYOUT_SHARE * 100);
 const FEE_PCT = 100 - HOST_PCT;
@@ -321,7 +319,8 @@ export function FoundingHostBeta({ signedIn, contactUrl }: { signedIn: boolean; 
   return (
     <section id="founding">
       <SectionTitle title="Founding Host Beta" />
-      <Card className="grid gap-6 p-5 md:grid-cols-2">
+      <FoundingSlotsMeter slots={FOUNDING_HOST_SLOTS} />
+      <Card className="mt-3 grid gap-6 p-5 md:grid-cols-2">
         <div className="space-y-2 text-sm text-zinc-400">
           <h3 className="text-xs font-medium uppercase tracking-wider text-zinc-500">Where things stand</h3>
           <p>
@@ -341,7 +340,8 @@ export function FoundingHostBeta({ signedIn, contactUrl }: { signedIn: boolean; 
             tokens instead of {HOST_PCT}%.
           </p>
           <p className="text-zinc-500">
-            A slot goes to each of the first {FOUNDING_HOST_SLOTS} accounts with a verified machine. The ledger pays the standard {HOST_PCT}%
+            A slot goes to each of the first {FOUNDING_HOST_SLOTS} accounts with a verified machine, in the order their first machine passed
+            the speed test; a machine quarantined for faking its hardware does not count. The ledger pays the standard {HOST_PCT}%
             automatically; the other {FEE_PCT}% is settled by hand for founding hosts until it is automated.
           </p>
           <div className="flex flex-wrap gap-3 pt-1">

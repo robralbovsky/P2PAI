@@ -130,6 +130,17 @@ Read it before changing anything; update it when a decision changes.
       `host_credit_conversions` and respect `MIN_CASH_PAYOUT_MICROCENTS` ($25): Stripe Connect charges the platform
       $2 per monthly active account + 0.25% + 25c per payout when the platform handles pricing.
 
+17. **Founding Host Beta is computed from the ledger, and only its count is public.** A slot belongs to each of the first
+    `FOUNDING_HOST_SLOTS` (15, `shared/src/pricing.ts`) accounts, ordered by the first passed benchmark of any of their machines
+    that is not quarantined now (`Store.listFoundingHosts`; no table, no migration). `GET /network/founding-hosts` returns only
+    `{ slots, claimed }`, cached 60 s in the orchestrator (`api/founding.ts`, serves the last good value if the DB fails); the web
+    proxies it at `/api/founding-slots` (CDN 30 s) for the live meter on `/host` (`app/host/founding-slots.tsx`). The 0% fee is
+    settled by hand: `orchestrator/scripts/founding-host-payouts.ts` (read-only) reads `Store.hostPayoutTotals` (ledger payouts
+    split standard / `:trusted` by the request's model id) and owes `payout × (1 − share) / share` per route, exact in integer µ¢
+    (`scripts/founding-settlement.ts`). Payout code lives only in `scripts/` and the Store: `test/founding.test.ts` fails if web,
+    shared or any served orchestrator module references it. Settlements are not recorded yet, so settle by `--since/--until`
+    period, never the same period twice.
+
 ### Request lifecycle
 1. Buyer sends `POST /v1/chat/completions` with `Authorization: Bearer <api key>` (stored as SHA-256). A `:trusted`
    suffix restricts routing to vetted nodes. Unknown model → 404; balance ≤ 0 → 402 `insufficient_quota`.
@@ -297,4 +308,5 @@ npm run build        # all workspaces
 npm run build -w orchestrator && npm run start:prod -w orchestrator   # production bundle (what systemd runs)
 npm run key:create -w orchestrator -- <userId> [label]     # mint a buyer key (headless)
 npm run token:create -w orchestrator -- <userId> [label]   # mint a join token (headless)
+npm run founding:payouts -w orchestrator -- [--since <date>] [--until <date>] [--json]   # founding-host 0% fee settlement (read-only)
 ```

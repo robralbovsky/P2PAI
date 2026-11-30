@@ -123,6 +123,37 @@ export interface LedgerSummaryRow {
   lastEntryAt: string | null;
 }
 
+/**
+ * An account holding a Founding Host Beta slot. Slots go in the order each account's first machine passed a
+ * verification benchmark; machines that are quarantined now (spoofed hardware) do not count.
+ */
+export interface FoundingHostRecord {
+  userId: string;
+  /** When the account's first non-quarantined machine first passed a benchmark. */
+  claimedAt: string;
+}
+
+/**
+ * What the ledger paid one host account, split by the share it was paid at: the standard route pays
+ * HOST_PAYOUT_SHARE, `<model>:trusted` pays TRUSTED_HOST_SHARE (known from the request's model id).
+ * Operator-only: read by orchestrator/scripts/founding-host-payouts.ts, never served over HTTP.
+ */
+export interface HostPayoutTotals {
+  userId: string;
+  /** Inference attempts with a payout > 0. */
+  paidAttempts: number;
+  standardPayoutMicrocents: number;
+  trustedPayoutMicrocents: number;
+  /** Paid rows whose request row is missing, so the route is unknown; counted as standard (the smaller top-up). */
+  unknownRoutePaidAttempts: number;
+}
+
+/** Half-open time window [since, until) over ledger rows; null = unbounded. ISO 8601 strings. */
+export interface LedgerWindow {
+  since: string | null;
+  until: string | null;
+}
+
 export interface BenchmarkInput {
   nodeId: string;
   model: string;
@@ -239,6 +270,12 @@ export interface Store {
   addUsageEntry(e: UsageEntryInput): Promise<void>;
   listUsageEntries(requestId: string): Promise<UsageEntry[]>;
   ledgerSummary(): Promise<LedgerSummaryRow[]>;
+
+  // Founding Host Beta
+  /** The first `limit` accounts with a verified machine, oldest claim first (ties: user id). */
+  listFoundingHosts(limit: number): Promise<FoundingHostRecord[]>;
+  /** Ledger payouts to these host accounts within `window`. Accounts with no paid rows are omitted. */
+  hostPayoutTotals(userIds: string[], window: LedgerWindow): Promise<HostPayoutTotals[]>;
 
   // Buyer credit (credit_balances). Balances only go up outside the orchestrator: Stripe webhook and
   // the signup starter grant (Postgres), or the dev seed (SQLite).

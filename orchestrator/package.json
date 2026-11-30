@@ -10,6 +10,7 @@
     "test": "tsx --test test/*.test.ts",
     "key:create": "tsx scripts/create-key.ts key",
     "token:create": "tsx scripts/create-key.ts token",
+    "founding:payouts": "tsx scripts/founding-host-payouts.ts",
     "build": "tsc -p tsconfig.json && node scripts/bundle.mjs",
     "start:prod": "node --enable-source-maps dist/index.mjs"
   },

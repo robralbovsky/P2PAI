@@ -18,6 +18,11 @@ export const HOST_CREDIT_BONUS = 0.25;
  * more than they are worth; below this, earnings wait (or are converted to credit).
  */
 export const MIN_CASH_PAYOUT_MICROCENTS = 25 * 100_000_000;
+/**
+ * Founding Host Beta: the first this-many accounts whose machine passed verification pay no platform fee.
+ * The ledger still pays the standard share; the rest is settled by hand with the operator script in orchestrator/scripts.
+ */
+export const FOUNDING_HOST_SLOTS = 15;
 
 /** A per-token price. µ¢ per token == cents per 1M tokens (6 µ¢/token = $0.06 / 1M). */
 export interface ModelPrice {

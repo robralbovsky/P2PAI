@@ -6,6 +6,7 @@ import { log } from "../log";
 import type { Registry } from "../nodes/registry";
 import type { AdminApi } from "./admin";
 import type { BatchApi } from "./batches";
+import { foundingSlotsReader } from "./founding";
 import { HttpError, corsHeaders, proxyInfo, sendError, sendJson } from "./http-util";
 import type { OpenAiApi } from "./openai";
 
@@ -50,6 +51,7 @@ export function createHttpServer(deps: HttpDeps): HttpServer {
   const { registry, openai, admin, batches, store, cfg } = deps;
   const startedAt = Date.now();
   const state: ServerState = { draining: false, inflight: 0 };
+  const foundingSlots = foundingSlotsReader(store);
 
   const server = createServer(async (req, res) => {
     const url = new URL(req.url ?? "/", "http://localhost");
@@ -81,6 +83,12 @@ export function createHttpServer(deps: HttpDeps): HttpServer {
         );
       }
       if (method === "GET" && url.pathname === "/v1/models") return openai.models(res);
+      if (method === "GET" && url.pathname === "/network/founding-hosts") {
+        // Public: the count only. Who holds a slot and what they are owed is operator-only (scripts/).
+        const slots = await foundingSlots().catch(() => null);
+        if (!slots) throw new HttpError(503, "Founding host count unavailable, retry shortly", "server_error", "service_unavailable");
+        return sendJson(res, 200, slots, { "Cache-Control": "public, max-age=30" });
+      }
       if (method === "POST" && url.pathname === "/v1/chat/completions") {
         if (state.draining) {
           throw new HttpError(503, "Orchestrator is restarting, retry in a few seconds", "server_error", "service_unavailable");

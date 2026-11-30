@@ -10,6 +10,8 @@ import { createUsers, startPglite } from "./pglite";
 
 const U1 = "11111111-1111-4111-8111-111111111111";
 const U2 = "22222222-2222-4222-8222-222222222222";
+const U4 = "44444444-4444-4444-8444-444444444444";
+const tick = () => new Promise((r) => setTimeout(r, 15));
 
 const hw = (chip: string): HardwareInfo => ({
   platform: "darwin", arch: "arm64", cpuModel: chip, chip, cpuCores: 8, gpuCores: 7, totalMemBytes: 8 * 1024 ** 3, gpus: [],
@@ -231,6 +233,71 @@ function contract(name: string, setup: () => Promise<{ store: Store; fund: Fund;
       assert.deepEqual(after, { balanceMicrocents: -500, promoMicrocents: 0 });
       for (const v of Object.values(after!)) assert.equal(typeof v, "number");
     });
+
+    it("lists founding hosts by first passed benchmark per account, skipping quarantined machines", async () => {
+      // node-a (U1) passed a benchmark in an earlier test; node-b (U2) has none yet.
+      assert.deepEqual((await store.listFoundingHosts(15)).map((h) => h.userId), [U1]);
+      const u1Claim = (await store.listFoundingHosts(15))[0]!.claimedAt;
+      assert.ok(!Number.isNaN(Date.parse(u1Claim)), "claimedAt is a timestamp");
+
+      await tick();
+      await store.createNode({ id: "node-q", userId: U4, secretHash: "q".repeat(64), name: "spoofer" });
+      await store.addBenchmark({ nodeId: "node-q", model: "llama3.2:3b", passed: true, reason: null, tps: 90, ttftMs: 100, ceilingTps: 30 });
+      await store.setNodeQuarantine("node-q", true, "exceeds physical ceiling");
+      await tick();
+      await store.addBenchmark({ nodeId: "node-b", model: "llama3.2:3b", passed: false, reason: "too slow: 1.0 tok/s < 3", tps: 1, ttftMs: 900, ceilingTps: 34 });
+      assert.deepEqual((await store.listFoundingHosts(15)).map((h) => h.userId), [U1], "failed and quarantined machines claim nothing");
+
+      await tick();
+      await store.addBenchmark({ nodeId: "node-b", model: "llama3.2:3b", passed: true, reason: null, tps: 12, ttftMs: 300, ceilingTps: 34 });
+      await store.addBenchmark({ nodeId: "node-a", model: "llama3.2:3b", passed: true, reason: null, tps: 20, ttftMs: 300, ceilingTps: 34 });
+      const hosts = await store.listFoundingHosts(15);
+      assert.deepEqual(hosts.map((h) => h.userId), [U1, U2]);
+      assert.equal(hosts[0]!.claimedAt, u1Claim, "a later re-benchmark keeps the original claim");
+      assert.deepEqual((await store.listFoundingHosts(1)).map((h) => h.userId), [U1], "limit");
+      assert.deepEqual(await store.listFoundingHosts(0), []);
+
+      // Lifting the quarantine restores the account's place, which predates node-b's pass.
+      await store.setNodeQuarantine("node-q", false, null);
+      assert.deepEqual((await store.listFoundingHosts(15)).map((h) => h.userId), [U1, U4, U2]);
+      await store.setNodeQuarantine("node-q", true, "exceeds physical ceiling");
+    });
+
+    it("totals host payouts per route within a half-open time window", async () => {
+      await tick();
+      const t0 = new Date().toISOString();
+      await tick();
+      await store.createRequest({ id: "req-f1", apiKeyId: "key-1", userId: U2, model: "llama3.2:3b", stream: true });
+      await store.createRequest({ id: "req-f2", apiKeyId: "key-1", userId: U2, model: "llama3.2:3b:trusted", stream: true });
+      const row = (o: Partial<UsageEntryInput>) => store.addUsageEntry(usage({ requestId: "req-f1", ...o }));
+      await row({ payoutMicrocents: 800 });
+      await row({ payoutMicrocents: 200, partial: true, status: "failed" }); // failover attempt: paid too
+      await row({ requestId: "req-f2", payoutMicrocents: 700 }); // :trusted route
+      await row({ requestId: "req-orphan", payoutMicrocents: 80 }); // no request row: route unknown
+      await row({ payoutMicrocents: 0 }); // starter credit / self-served: not a paid attempt
+      await row({ requestId: "bench-f", kind: "benchmark", payoutMicrocents: 0 });
+      await row({ nodeId: "node-b", hostUserId: U2, payoutMicrocents: 400 });
+      await tick();
+      const t1 = new Date().toISOString();
+      await tick();
+      await row({ payoutMicrocents: 1000 });
+
+      const inWindow = await store.hostPayoutTotals([U1, U2, U4], { since: t0, until: t1 });
+      assert.deepEqual(inWindow, [
+        { userId: U1, paidAttempts: 4, standardPayoutMicrocents: 1080, trustedPayoutMicrocents: 700, unknownRoutePaidAttempts: 1 },
+        { userId: U2, paidAttempts: 1, standardPayoutMicrocents: 400, trustedPayoutMicrocents: 0, unknownRoutePaidAttempts: 0 },
+      ]);
+      const later = await store.hostPayoutTotals([U1], { since: t1, until: null });
+      assert.deepEqual(later, [{ userId: U1, paidAttempts: 1, standardPayoutMicrocents: 1000, trustedPayoutMicrocents: 0, unknownRoutePaidAttempts: 0 }]);
+      const allTime = (await store.hostPayoutTotals([U1], { since: null, until: null }))[0]!;
+      assert.ok(allTime.standardPayoutMicrocents >= 2080, "unbounded window includes everything");
+      assert.equal(allTime.trustedPayoutMicrocents, 700);
+      assert.deepEqual(await store.hostPayoutTotals([U2], { since: null, until: t0 }), [
+        { userId: U2, paidAttempts: 1, standardPayoutMicrocents: 112, trustedPayoutMicrocents: 0, unknownRoutePaidAttempts: 0 },
+      ], "until is exclusive of later rows");
+      assert.deepEqual(await store.hostPayoutTotals([], { since: null, until: null }), []);
+      assert.deepEqual(await store.hostPayoutTotals([U4], { since: null, until: null }), [], "no paid rows: omitted");
+    });
   });
 }
 
@@ -242,7 +309,7 @@ contract("SqliteStore", async () => {
 
 contract("PostgresStore (PGlite + all migrations)", async () => {
   const { db, client } = await startPglite();
-  await createUsers(db, [U1, U2]);
+  await createUsers(db, [U1, U2, U4]);
   const fund: Fund = async (userId, balance, promo) => {
     await client.query("update public.credit_balances set balance_microcents = $2, promo_microcents = $3 where user_id = $1", [userId, balance, promo]);
   };

@@ -14,8 +14,11 @@ import type {
   BatchStatus,
   CreditBalance,
   BenchmarkInput,
+  FoundingHostRecord,
+  HostPayoutTotals,
   JoinTokenRecord,
   LedgerSummaryRow,
+  LedgerWindow,
   NodeEventType,
   NodeRecord,
   RequestRecord,
@@ -487,6 +490,43 @@ export class PostgresStore implements Store {
       payoutMicrocents: Number(r.payout),
       benchmarkJobs: Number(r.bench_jobs),
       lastEntryAt: iso(r.last_at),
+    }));
+  }
+
+  // ── Founding Host Beta ──
+  async listFoundingHosts(limit: number): Promise<FoundingHostRecord[]> {
+    const { rows } = await this.db.query(
+      `select n.user_id, min(b.created_at) as claimed_at
+       from public.benchmarks b join public.nodes n on n.id = b.node_id
+       where b.passed and not n.quarantined and n.user_id is not null
+       group by n.user_id order by claimed_at, n.user_id limit $1`,
+      [Math.max(0, Math.floor(limit))],
+    );
+    return rows.map((r) => ({ userId: String(r.user_id), claimedAt: iso(r.claimed_at)! }));
+  }
+  async hostPayoutTotals(userIds: string[], window: LedgerWindow): Promise<HostPayoutTotals[]> {
+    if (userIds.length === 0) return [];
+    const { rows } = await this.db.query(
+      `select l.host_user_id,
+         count(*)                                                                       as paid_attempts,
+         coalesce(sum(l.payout_microcents) filter (where r.model like '_%:trusted'), 0)  as trusted_payout,
+         coalesce(sum(l.payout_microcents) filter (where r.model is null or r.model not like '_%:trusted'), 0) as standard_payout,
+         count(*) filter (where r.id is null)                                           as unknown_route
+       from public.usage_ledger l left join public.requests r on r.id = l.request_id
+       where l.kind = 'inference' and l.payout_microcents > 0
+         and l.host_user_id::text = any($1::text[])
+         and ($2::timestamptz is null or l.created_at >= $2::timestamptz)
+         and ($3::timestamptz is null or l.created_at < $3::timestamptz)
+       group by l.host_user_id order by l.host_user_id`,
+      [userIds, window.since, window.until],
+    );
+    // count()/sum(bigint) come back as strings from pg (int8/numeric) — normalize.
+    return rows.map((r) => ({
+      userId: String(r.host_user_id),
+      paidAttempts: Number(r.paid_attempts),
+      standardPayoutMicrocents: Number(r.standard_payout),
+      trustedPayoutMicrocents: Number(r.trusted_payout),
+      unknownRoutePaidAttempts: Number(r.unknown_route),
     }));
   }
 }
