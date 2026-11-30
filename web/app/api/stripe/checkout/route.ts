@@ -36,11 +36,12 @@ export async function POST(req: Request) {
     const metadata = { user_id: user.id, credits_cents: String(pack.cents) };
     const session = await getStripe().checkout.sessions.create({
       mode: "payment",
-      // Instant methods only, so credit lands right after the redirect back: no US bank (ACH) debits, which take
-      // days and can fail after the fact, and no Klarna. Apple Pay and Google Pay are card wallets and stay
-      // available under "card". This API version (stripe SDK 23, 2026-11-18.endive) has no `payment_method_types`
-      // on Checkout Sessions; `allowed_payment_method_types` filters the methods enabled in the Dashboard to these.
-      allowed_payment_method_types: ["card", "link"],
+      // Instant methods only, so credit lands right after the redirect back: card (Apple Pay and Google Pay are card
+      // wallets and come with it) and Cash App Pay. Excluded: Link, US bank (ACH) debits, which take days and can
+      // fail after the fact, and Klarna. This API version (stripe SDK 23, 2026-11-18.endive) has no
+      // `payment_method_types` on Checkout Sessions; `allowed_payment_method_types` filters the methods enabled in
+      // the Dashboard to these, so Cash App Pay must also be turned on there (it is shown for USD payments only).
+      allowed_payment_method_types: ["card", "cashapp"],
       line_items: [{ price, quantity: 1 }],
       client_reference_id: user.id,
       ...(user.email ? { customer_email: user.email } : {}),
