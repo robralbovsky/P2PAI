@@ -70,13 +70,21 @@ const stream = await client.chat.completions.create({
 for await (const chunk of stream) process.stdout.write(chunk.choices[0]?.delta?.content ?? "");`;
 }
 
-/** Host setup command. `wsUrl` must already be ws:// or wss:// (see toWsUrl). */
-export function hostSetup(repoUrl: string, wsUrl: string, joinToken: string): string {
-  return [
-    `git clone ${repoUrl} p2pai && cd p2pai && npm install`,
-    `ollama pull llama3.2:3b   # or any chat model`,
-    `npm run agent -- --backend ollama \\`,
-    `  --orchestrator ${wsUrl} \\`,
-    `  --join-token ${joinToken}`,
-  ].join("\n");
+export interface HostSetupSteps {
+  model: string;
+  install: string;
+  connect: string;
+}
+
+/**
+ * Host setup, one copyable block per step. Each line is a standalone command: no `&&` (Windows
+ * PowerShell 5.1 has none), no line continuations, no comments (cmd.exe has no `#`), so a block
+ * pastes unchanged into bash, zsh, PowerShell and cmd.exe. `wsUrl` must already be ws:// or wss://.
+ */
+export function hostSetupSteps(repoUrl: string, wsUrl: string, joinToken: string): HostSetupSteps {
+  return {
+    model: "ollama pull llama3.2:3b",
+    install: [`git clone ${repoUrl} p2pai`, "cd p2pai", "npm install"].join("\n"),
+    connect: `npm run agent -- --backend ollama --orchestrator ${wsUrl} --join-token ${joinToken}`,
+  };
 }

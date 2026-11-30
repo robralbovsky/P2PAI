@@ -29,8 +29,9 @@ const BATCH_OFF = `${Math.round((1 - BATCH_PRICE_MULTIPLIER) * 100)}%`;
 export default async function Home() {
   const user = await currentUser();
   // Signed in → straight to the dashboard; otherwise create an account first, then land there.
+  // /host is public (setup guide + security FAQ), so prospective hosts read it before signing up.
   const buyerHref = user ? "/buyer" : "/login?mode=signup&next=/buyer";
-  const hostHref = user ? "/host" : "/login?mode=signup&next=/host";
+  const hostHref = "/host";
 
   return (
     <ModelProvider>

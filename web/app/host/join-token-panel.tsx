@@ -1,20 +1,23 @@
 "use client";
 import { useActionState } from "react";
 import { CodeBlock, SubmitButton } from "@/components/client";
-import { Card, Notice } from "@/components/ui";
-import { hostSetup } from "@/lib/snippets";
+import { Notice } from "@/components/ui";
+import { hostSetupSteps } from "@/lib/snippets";
 import { type JoinTokenState, generateJoinToken } from "./actions";
 
-/** `orchestratorWsUrl` is the ws:// / wss:// form: agents dial the WebSocket directly. */
+/**
+ * Step 3 of the setup guide for a signed-in host: mint a join token, show the connect command with it.
+ * `orchestratorWsUrl` is the ws:// / wss:// form: agents dial the WebSocket directly.
+ */
 export function JoinTokenPanel({ orchestratorWsUrl, repoUrl }: { orchestratorWsUrl: string; repoUrl: string }) {
   const [state, action] = useActionState<JoinTokenState, FormData>(generateJoinToken, {});
 
-  const setup = state.token ? hostSetup(repoUrl, orchestratorWsUrl, state.token) : null;
+  const connect = state.token ? hostSetupSteps(repoUrl, orchestratorWsUrl, state.token).connect : null;
 
   return (
-    <Card className="p-5">
+    <div className="space-y-3">
       <form action={action} className="flex flex-wrap items-end gap-3">
-        <label className="min-w-56 flex-1">
+        <label className="min-w-48 flex-1">
           <span className="mb-1 block text-xs font-medium text-zinc-400">Machine label</span>
           <input
             name="label"
@@ -26,26 +29,17 @@ export function JoinTokenPanel({ orchestratorWsUrl, repoUrl }: { orchestratorWsU
         <SubmitButton pendingText="Generating…">Generate join token</SubmitButton>
       </form>
 
-      {state.error ? (
-        <div className="mt-4">
-          <Notice tone="red">{state.error}</Notice>
-        </div>
-      ) : null}
+      {state.error ? <Notice tone="red">{state.error}</Notice> : null}
 
-      {setup ? (
-        <div className="mt-5 space-y-3">
+      {connect ? (
+        <>
           <Notice tone="green">
             Token for <b>{state.label}</b> created. Copy it now: it is shown only once and can enroll machines until{" "}
             {new Date(state.expiresAt!).toLocaleDateString()}.
           </Notice>
-          <CodeBlock code={setup} />
-          <p className="text-xs text-zinc-500">
-            Using MLX instead? Replace <code className="font-mono">--backend ollama</code> with{" "}
-            <code className="font-mono">--backend mlx --backend-url http://127.0.0.1:8080</code>. Add{" "}
-            <code className="font-mono">--require-idle 5</code> to serve only after 5 idle minutes.
-          </p>
-        </div>
+          <CodeBlock code={connect} />
+        </>
       ) : null}
-    </Card>
+    </div>
   );
 }

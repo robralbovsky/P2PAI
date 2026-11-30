@@ -1,14 +1,17 @@
-// Host Earnings Dashboard: enroll machines, watch them live, see tokens served and earnings.
+// /host. Signed out: public setup guide, security FAQ and founding-host beta, so a GPU owner can
+// check what the agent does before creating an account. Signed in: the Host Earnings Dashboard
+// (enroll machines, watch them live, tokens served, earnings) with the same guide built in.
 import { HOST_CREDIT_BONUS, MIN_CASH_PAYOUT_MICROCENTS, formatUsd } from "@p2pai/shared/pricing";
 import { AutoRefresh, SubmitButton } from "@/components/client";
 import { Badge, Card, Empty, Notice, SectionTitle, Stat, fmtInt, td, th, timeAgo } from "@/components/ui";
-import { AGENT_REPO_URL, ORCHESTRATOR_WS_URL } from "@/lib/env";
-import { requireUser } from "@/lib/supabase/server";
+import { AGENT_REPO_URL, HOST_CONTACT_URL, ORCHESTRATOR_WS_URL } from "@/lib/env";
+import { createClient, currentUser } from "@/lib/supabase/server";
 import { convertEarnings, revokeJoinToken } from "./actions";
+import { FoundingHostBeta, SecurityFaq, SetupGuide } from "./host-info";
 import { JoinTokenPanel } from "./join-token-panel";
 
 export const dynamic = "force-dynamic";
-export const metadata = { title: "Host dashboard · VRAMGrid" };
+export const metadata = { title: "Host · VRAMGrid" };
 
 interface NodeRow {
   id: string;
@@ -50,8 +53,48 @@ function status(n: NodeRow) {
   return n.verified ? <Badge tone="green">online · verified</Badge> : <Badge tone="amber">online · verifying</Badge>;
 }
 
-export default async function HostDashboard({ searchParams }: { searchParams: Promise<{ converted?: string | string[] }> }) {
-  const { supabase } = await requireUser("/host");
+type SearchParams = Promise<{ converted?: string | string[] }>;
+
+export default async function HostPage({ searchParams }: { searchParams: SearchParams }) {
+  // Only the page is public: host data is queried for a signed-in user only, and under RLS.
+  const user = await currentUser();
+  return user ? <HostDashboard searchParams={searchParams} /> : <PublicHostPage />;
+}
+
+const GLANCE = [
+  "Outbound connection only: no open ports, no router changes",
+  "Four message types; no remote commands, file access or model downloads",
+  "No files or telemetry leave the machine",
+];
+
+function PublicHostPage() {
+  return (
+    <div className="space-y-12">
+      <div>
+        <h1 className="text-2xl font-semibold tracking-tight">Host a node</h1>
+        <p className="mt-1 max-w-2xl text-sm text-zinc-400">
+          Run a small open-source agent next to Ollama or another local model server, and sell inference from your Mac or GPU when you are
+          not using it. Read what it does first; every answer below links the source file it describes.
+        </p>
+        <ul className="mt-4 flex flex-wrap gap-2">
+          {GLANCE.map((g) => (
+            <li key={g}>
+              <a href="#security" className="inline-block rounded-md border border-zinc-800 bg-zinc-900/50 px-2.5 py-1 text-xs text-zinc-300 hover:border-zinc-700">
+                {g}
+              </a>
+            </li>
+          ))}
+        </ul>
+      </div>
+      <SetupGuide repoUrl={AGENT_REPO_URL} wsUrl={ORCHESTRATOR_WS_URL} tokenSlot={null} />
+      <SecurityFaq repoUrl={AGENT_REPO_URL} wsUrl={ORCHESTRATOR_WS_URL} />
+      <FoundingHostBeta signedIn={false} contactUrl={HOST_CONTACT_URL} />
+    </div>
+  );
+}
+
+async function HostDashboard({ searchParams }: { searchParams: SearchParams }) {
+  const supabase = await createClient();
   const converted = (await searchParams).converted;
   const [nodesRes, statsRes, tokensRes, earningsRes] = await Promise.all([
     supabase
@@ -103,7 +146,7 @@ export default async function HostDashboard({ searchParams }: { searchParams: Pr
       <section>
         <SectionTitle
           title="Use your earnings"
-          subtitle={`Take them as API credit with a ${bonusPct}% bonus, now. Cash payouts (Stripe Connect) start at ${formatUsd(MIN_CASH_PAYOUT_MICROCENTS)}.`}
+          subtitle={`Take them as API credit with a ${bonusPct}% bonus, now. Cash payouts (Stripe Connect, ${formatUsd(MIN_CASH_PAYOUT_MICROCENTS)} minimum) are not live yet.`}
         />
         {converted === "error" ? <Notice tone="red">Could not convert your earnings. Has supabase/migrations/005_host_earnings.sql been applied?</Notice> : null}
         {typeof converted === "string" && converted !== "error" && Number(converted) > 0 ? (
@@ -130,16 +173,17 @@ export default async function HostDashboard({ searchParams }: { searchParams: Pr
         )}
       </section>
 
-      <section>
-        <SectionTitle title="Connect a machine" subtitle="Generate a join token and run the command on the Mac or PC you want to share." />
-        <JoinTokenPanel orchestratorWsUrl={ORCHESTRATOR_WS_URL} repoUrl={AGENT_REPO_URL} />
-      </section>
+      <SetupGuide
+        repoUrl={AGENT_REPO_URL}
+        wsUrl={ORCHESTRATOR_WS_URL}
+        tokenSlot={<JoinTokenPanel orchestratorWsUrl={ORCHESTRATOR_WS_URL} repoUrl={AGENT_REPO_URL} />}
+      />
 
       <section>
         <SectionTitle title="Your machines" />
         <Card className="overflow-x-auto">
           {nodes.length === 0 ? (
-            <Empty>No machines yet. Generate a join token above and run the setup command.</Empty>
+            <Empty>No machines yet. Follow the three setup steps above.</Empty>
           ) : (
             <table className="w-full">
               <thead className="border-b border-zinc-800">
@@ -243,6 +287,9 @@ export default async function HostDashboard({ searchParams }: { searchParams: Pr
           )}
         </Card>
       </section>
+
+      <SecurityFaq repoUrl={AGENT_REPO_URL} wsUrl={ORCHESTRATOR_WS_URL} />
+      <FoundingHostBeta signedIn contactUrl={HOST_CONTACT_URL} />
     </div>
   );
 }

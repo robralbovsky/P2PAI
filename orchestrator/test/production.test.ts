@@ -9,7 +9,7 @@ import { toHttpUrl, toWsUrl } from "@p2pai/shared/urls";
 import { corsHeaders, parseCorsOrigins, proxyInfo } from "../src/api/http-util";
 import { SqliteStore } from "../src/db/sqlite";
 import { parseGridStatus } from "../../web/lib/grid";
-import { curlUnix, curlWindowsCmd, hostSetup, nodeSdk } from "../../web/lib/snippets";
+import { curlUnix, curlWindowsCmd, hostSetupSteps, nodeSdk } from "../../web/lib/snippets";
 
 process.env.P2P_SKIP_DOTENV = "1";
 const { config } = await import("../src/config");
@@ -88,11 +88,14 @@ describe("orchestrator URL conversion", () => {
 describe("dashboard snippets", () => {
   const base = "https://api.p2pai.example";
 
-  it("host setup command uses the wss:// form", () => {
-    const cmd = hostSetup("https://github.com/x/y.git", toWsUrl(base), "jt-p2p-abc");
-    assert.match(cmd, /--orchestrator wss:\/\/api\.p2pai\.example \\/);
-    assert.match(cmd, /--join-token jt-p2p-abc/);
-    assert.doesNotMatch(cmd, /https:\/\/api/);
+  it("host setup uses the wss:// form and pastes into any shell", () => {
+    const steps = hostSetupSteps("https://github.com/x/y.git", toWsUrl(base), "jt-p2p-abc");
+    assert.match(steps.connect, /--orchestrator wss:\/\/api\.p2pai\.example --join-token jt-p2p-abc$/);
+    assert.doesNotMatch(steps.connect, /https:\/\/api|\n/);
+    for (const cmd of Object.values(steps)) {
+      // No `&&` (Windows PowerShell 5.1), continuations (\ ^ `), comments (#) or redirect-like <>.
+      assert.doesNotMatch(cmd, /&&|[\\^`#<>]/);
+    }
   });
 
   it("unix curl keeps https:// and single-quoted JSON", () => {

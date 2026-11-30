@@ -1,5 +1,6 @@
 // Next.js 16 proxy (formerly middleware): refresh the Supabase session cookie on every request
-// and keep signed-out users out of the dashboards.
+// and keep signed-out users out of the buyer dashboard. /host is public: signed-out visitors get the
+// setup guide and security FAQ; the page itself only queries host data for a signed-in user.
 import { createServerClient } from "@supabase/ssr";
 import { NextResponse, type NextRequest } from "next/server";
 import { SUPABASE_CONFIGURED, SUPABASE_KEY, SUPABASE_URL } from "./lib/env";
@@ -23,7 +24,7 @@ export async function proxy(request: NextRequest) {
   } = await supabase.auth.getUser();
 
   const path = request.nextUrl.pathname;
-  if (!user && (path.startsWith("/host") || path.startsWith("/buyer"))) {
+  if (!user && path.startsWith("/buyer")) {
     const url = request.nextUrl.clone();
     url.pathname = "/login";
     url.search = `?next=${encodeURIComponent(path)}`;

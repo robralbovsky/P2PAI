@@ -87,7 +87,10 @@ Read it before changing anything; update it when a decision changes.
     because it keeps inline comments in values.
 13. **Orchestrator URL has one canonical form per audience** (`@p2pai/shared/urls`): buyers get `https://`
     (`toHttpUrl`), agents get `wss://` (`toWsUrl`). The web derives both from `NEXT_PUBLIC_ORCHESTRATOR_URL`;
-    the agent accepts either. Dashboard snippets are pure functions in `web/lib/snippets.ts` (unit-tested).
+    the agent accepts either. Dashboard snippets are pure functions in `web/lib/snippets.ts` (unit-tested); host setup
+    commands avoid `&&`, continuations and comments so they paste into bash, zsh, PowerShell 5.1 and cmd.
+    `/host` is public: signed out it is the setup guide + security FAQ (`web/app/host/host-info.tsx`, every claim checked
+    against the agent's code: update it when the agent or protocol changes); signed in it is the host dashboard.
 
 14. **Credits only go up through one function.** Stripe Checkout (`web/app/api/stripe/*`): the checkout route takes
     the user from the Supabase session and the Price from env (`STRIPE_PRICE_<pack>`: 5, 10, 25, 50, 100; a pack is offered only if its env var is set; the client sends only a pack id).
@@ -216,6 +219,7 @@ from `.env` are seeded as secrets of the user `local-dev`.
 | `P2P_ORCHESTRATOR_URL` | `ws://localhost:8787` | Agent: where to connect |
 | `NEXT_PUBLIC_SUPABASE_URL` / `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` | — | `web/.env.local`; anon key also accepted as `NEXT_PUBLIC_SUPABASE_ANON_KEY` |
 | `NEXT_PUBLIC_ORCHESTRATOR_URL` | `http://localhost:8787` | `web/.env.local`; shown in curl and host setup commands |
+| `NEXT_PUBLIC_HOST_CONTACT_URL` | — | `https://` (Discord invite, booking link) or `mailto:`; the "hands-on setup help" button on `/host`. Unset = no button |
 | `STRIPE_SECRET_KEY` / `STRIPE_WEBHOOK_SECRET` | — | Web (server-only): create Checkout Sessions / verify webhook signatures |
 | `STRIPE_PRICE_5` / `_10` / `_25` / `_50` / `_100` | — | Web (server-only): Stripe Price ids for the one-time credit packs; unset = pack not offered |
 | `P2P_RATE_LIMIT_RPM` | `120` | Requests per minute per API key (0 = off); 429 with `Retry-After` |
