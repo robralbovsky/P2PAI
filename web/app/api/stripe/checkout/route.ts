@@ -1,14 +1,15 @@
-// POST { packId: "5" | "10" } → { url } of a Stripe Checkout Session for the signed-in user.
+// POST { packId: "5" | "10" | "25" | "50" | "100" } → { url } of a Stripe Checkout Session for the signed-in user.
 // The user comes from the Supabase session cookie and the price from server env; nothing about
 // identity or amount is taken from the request body.
 import { z } from "zod";
-import { CREDIT_PACKS } from "@/lib/credit-packs";
+import { CREDIT_PACKS, PACK_IDS, isPackId } from "@/lib/credit-packs";
 import { getStripe, priceIdFor } from "@/lib/stripe";
 import { currentUser } from "@/lib/supabase/server";
 
 export const dynamic = "force-dynamic";
 
-const Body = z.object({ packId: z.enum(["5", "10"]) });
+const Body = z.object({ packId: z.string().refine(isPackId, "unknown pack") });
+const PACK_LIST = PACK_IDS.map((k) => JSON.stringify(k)).join(" | ");
 
 const fail = (status: number, message: string) => Response.json({ error: message }, { status });
 
@@ -22,7 +23,7 @@ export async function POST(req: Request) {
   if (!user) return fail(401, "Sign in to buy credits");
 
   const parsed = Body.safeParse(await req.json().catch(() => null));
-  if (!parsed.success) return fail(400, 'Body must be { "packId": "5" | "10" }');
+  if (!parsed.success || !isPackId(parsed.data.packId)) return fail(400, "Body must be { \"packId\": " + PACK_LIST + " }");
   const pack = CREDIT_PACKS[parsed.data.packId];
 
   const price = priceIdFor(pack.id);

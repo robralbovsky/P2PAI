@@ -19,10 +19,14 @@ const paid = (over: Partial<CheckoutSessionLike> = {}): CheckoutSessionLike => (
 });
 
 describe("credit packs", () => {
-  it("$5 and $10 packs map to 500 and 1000 cents", () => {
+  it("$5 to $100 packs map to their cents, and $25 is the featured one", () => {
     assert.equal(CREDIT_PACKS["5"].cents, 500);
     assert.equal(CREDIT_PACKS["10"].cents, 1000);
-    assert.deepEqual([...PACK_CENTS].sort((a, b) => a - b), [500, 1000]);
+    assert.deepEqual([...PACK_CENTS].sort((a, b) => a - b), [500, 1000, 2500, 5000, 10000]);
+    for (const p of Object.values(CREDIT_PACKS)) assert.equal(p.label, "$" + p.cents / 100);
+    assert.deepEqual(Object.values(CREDIT_PACKS).filter((p) => p.featured).map((p) => p.id), ["25"]);
+    // credit_user_from_stripe() refuses more than $1000 in one session.
+    assert.ok(Math.max(...PACK_CENTS) <= 100_000);
     assert.equal(isPackId("10"), true);
     assert.equal(isPackId("1000"), false);
     assert.equal(isPackId("toString"), false);

@@ -6,6 +6,7 @@ import { Badge, Card, Empty, Notice, SectionTitle, Stat, fmtInt, td, th, timeAgo
 import { ORCHESTRATOR_URL } from "@/lib/env";
 import { getModels } from "@/lib/orchestrator";
 import { curlUnix, curlWindowsCmd, pythonSdk } from "@/lib/snippets";
+import { availablePacks } from "@/lib/stripe";
 import { requireUser } from "@/lib/supabase/server";
 import { revokeApiKey } from "./actions";
 import { BuyCreditsPanel } from "./buy-credits-panel";
@@ -116,7 +117,7 @@ export default async function BuyerDashboard({ searchParams }: { searchParams: P
 
       <section>
         <SectionTitle title="Buy credits" subtitle="Prepaid packs, paid with Stripe Checkout. One-time payment, no subscription." />
-        <BuyCreditsPanel />
+        <BuyCreditsPanel packs={availablePacks()} />
       </section>
 
       <section>

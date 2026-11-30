@@ -2,9 +2,10 @@
 // Credit pack buttons: POST the pack id, then hand the browser to Stripe Checkout.
 import { useState } from "react";
 import { Card, Notice } from "@/components/ui";
-import { CREDIT_PACKS, PACK_IDS, type PackId } from "@/lib/credit-packs";
+import { CREDIT_PACKS, type PackId } from "@/lib/credit-packs";
 
-export function BuyCreditsPanel() {
+/** `packs`: the packs whose Stripe Price is configured (decided on the server). */
+export function BuyCreditsPanel({ packs }: { packs: PackId[] }) {
   const [pending, setPending] = useState<PackId | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -29,8 +30,9 @@ export function BuyCreditsPanel() {
 
   return (
     <Card className="p-5">
-      <div className="grid gap-3 sm:grid-cols-2">
-        {PACK_IDS.map((id) => {
+      {packs.length === 0 ? <Notice tone="amber">Payments are not configured yet.</Notice> : null}
+      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+        {packs.map((id) => {
           const pack = CREDIT_PACKS[id];
           const busy = pending === id;
           return (
@@ -40,11 +42,14 @@ export function BuyCreditsPanel() {
               onClick={() => buy(id)}
               disabled={pending !== null}
               aria-busy={busy}
-              className="group flex items-center justify-between rounded-lg border border-zinc-800 bg-zinc-900 px-5 py-4 text-left transition hover:border-emerald-500/60 hover:bg-zinc-800/60 disabled:cursor-not-allowed disabled:opacity-60"
+              className={"group flex items-center justify-between rounded-lg border " + (pack.featured ? "border-emerald-500/60" : "border-zinc-800") + " bg-zinc-900 px-5 py-4 text-left transition hover:border-emerald-500/60 hover:bg-zinc-800/60 disabled:cursor-not-allowed disabled:opacity-60"}
             >
               <span>
                 <span className="block text-2xl font-semibold tabular-nums text-zinc-100">{pack.label}</span>
-                <span className="mt-0.5 block text-xs text-zinc-500">{pack.label} of inference credit</span>
+                <span className="mt-0.5 block text-xs text-zinc-500">
+                  {pack.featured ? <span className="font-medium text-emerald-400">Most popular · </span> : null}
+                  {pack.label} of inference credit
+                </span>
               </span>
               <span className="flex items-center gap-2 rounded-md bg-emerald-500 px-3.5 py-2 text-sm font-medium text-zinc-950 group-hover:bg-emerald-400">
                 {busy ? (

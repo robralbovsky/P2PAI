@@ -7,10 +7,11 @@ import {
   type InferParams,
   type Usage,
   type WireMessage,
+  modelPrice,
   payableMicrocents,
   priceAttempt,
+  routePrice,
   splitDebit,
-  tierFor,
 } from "@p2pai/shared";
 import type { Config } from "../config";
 import type { Store } from "../db/store";
@@ -25,10 +26,15 @@ export interface CompletionRequest {
   apiKeyId: string | null;
   /** Buyer (owner of the API key). */
   userId: string | null;
+  /** The model hosts serve (route suffixes such as `:trusted` already removed). */
   model: string;
   messages: WireMessage[];
   params: InferParams;
   stream: boolean;
+  /** Premium route: vetted hosts only, at TRUSTED_PRICE_MULTIPLIER. */
+  trusted?: boolean;
+  /** Batch API work: idle hosts only, never queues, at BATCH_PRICE_MULTIPLIER. */
+  batch?: boolean;
 }
 
 export interface CompletionSink {
@@ -114,12 +120,15 @@ export class Dispatcher {
       error,
     });
 
-    if (!this.registry.hasModel(req.model)) {
+    const filter = { trustedOnly: req.trusted === true, idleOnly: req.batch === true };
+    if (!this.registry.hasModel(req.model, filter)) {
       return result("failed", null, {
         httpStatus: 404,
         type: "invalid_request_error",
         code: "model_not_found",
-        message: `The model '${req.model}' is not served by any connected host. See GET /v1/models.`,
+        message: req.trusted
+          ? `No vetted host serves '${req.model}' right now, so '${req.model}:trusted' is unavailable. See GET /v1/models.`
+          : `The model '${req.model}' is not served by any connected host. See GET /v1/models.`,
       });
     }
 
@@ -140,7 +149,8 @@ export class Dispatcher {
 
     while (attempts < this.cfg.maxAttempts) {
       if (signal.aborted) return result("client_closed", null, null);
-      const node = await this.registry.waitForNode(req.model, exclude, this.cfg.queueTimeoutMs, signal);
+      // Batch work never waits in line behind interactive traffic: the batch runner retries it later.
+      const node = await this.registry.waitForNode(req.model, exclude, req.batch ? 0 : this.cfg.queueTimeoutMs, signal, filter);
       if (signal.aborted) return result("client_closed", null, null);
       if (!node) {
         const msg = attempts === 0 ? `No host is currently available for '${req.model}'. Retry shortly.` : `All hosts failed (${lastFailure}).`;
@@ -192,10 +202,15 @@ export class Dispatcher {
       // A buyer's own machine serves them for free and earns nothing: no money moves, so there is
       // nothing to farm, and a host can try its own machine through the API.
       const selfServed = node.userId !== null && node.userId === buyer;
+      const route = routePrice(modelPrice(req.model, node.model(req.model)?.sizeBytes, this.cfg.modelPrices), {
+        trusted: req.trusted === true,
+        batch: req.batch === true,
+      });
       const price = selfServed
         ? { costMicrocents: 0, payoutMicrocents: 0 }
         : priceAttempt({
-            tier: tierFor(node.model(req.model)?.sizeBytes),
+            price: route.price,
+            hostShare: route.hostShare,
             promptTokens: credited.promptTokens,
             completionTokens: credited.completionTokens,
             billPrompt,

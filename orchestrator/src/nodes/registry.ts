@@ -16,6 +16,16 @@ import { hashSecret, verifySecret } from "@p2pai/shared/keys";
 import { newId, newSecret } from "../util/ids";
 import { NodeSession } from "./session";
 
+/** Which nodes a job may use. */
+export interface RouteFilter {
+  /** Premium `<model>:trusted` route: vetted hosts only. */
+  trustedOnly?: boolean;
+  /** Batch work: only nodes with nothing running, so it never slows interactive traffic. */
+  idleOnly?: boolean;
+}
+
+const fits = (s: NodeSession, f: RouteFilter) => (!f.trustedOnly || s.trusted) && (!f.idleOnly || s.activeJobs === 0);
+
 const HELLO_TIMEOUT_MS = 10_000;
 const TOUCH_DB_EVERY_MS = 60_000;
 
@@ -53,15 +63,15 @@ export class Registry extends EventEmitter {
     return [...this.sessions.values()].filter((s) => !s.closed);
   }
 
-  /** Any connected (even busy/unverified) node advertising this model? */
-  hasModel(model: string): boolean {
-    return this.online().some((s) => !s.quarantined && !!s.model(model));
+  /** Any connected (even busy/unverified) node advertising this model (on this route)? */
+  hasModel(model: string, filter: RouteFilter = {}): boolean {
+    return this.online().some((s) => !s.quarantined && !!s.model(model) && (!filter.trustedOnly || s.trusted));
   }
 
   /** Best routable node: fewest active jobs, then fastest measured tok/s, random tiebreak. */
-  pick(model: string, exclude: Set<string>): NodeSession | null {
+  pick(model: string, exclude: Set<string>, filter: RouteFilter = {}): NodeSession | null {
     const now = Date.now();
-    const candidates = this.online().filter((s) => !exclude.has(s.id) && s.isRoutable(model, this.cfg.requireVerified, now));
+    const candidates = this.online().filter((s) => !exclude.has(s.id) && fits(s, filter) && s.isRoutable(model, this.cfg.requireVerified, now));
     if (!candidates.length) return null;
     candidates.sort(
       (a, b) =>
@@ -73,8 +83,8 @@ export class Registry extends EventEmitter {
   }
 
   /** Wait (event-driven, with a slow safety poll) until a node can take the job. */
-  async waitForNode(model: string, exclude: Set<string>, timeoutMs: number, signal: AbortSignal): Promise<NodeSession | null> {
-    const immediate = this.pick(model, exclude);
+  async waitForNode(model: string, exclude: Set<string>, timeoutMs: number, signal: AbortSignal, filter: RouteFilter = {}): Promise<NodeSession | null> {
+    const immediate = this.pick(model, exclude, filter);
     if (immediate || timeoutMs <= 0) return immediate;
     return new Promise((resolve) => {
       let settled = false;
@@ -88,8 +98,8 @@ export class Registry extends EventEmitter {
         resolve(s);
       };
       const check = () => {
-        if (!this.hasModel(model)) return finish(null);
-        const s = this.pick(model, exclude);
+        if (!this.hasModel(model, filter)) return finish(null);
+        const s = this.pick(model, exclude, filter);
         if (s) finish(s);
       };
       const onAbort = () => finish(null);
@@ -100,19 +110,39 @@ export class Registry extends EventEmitter {
     });
   }
 
-  /** Aggregated model catalog across live, non-quarantined nodes. */
+  /**
+   * Aggregated model catalog across live, non-quarantined nodes. `maxSizeBytes` is the largest weight size any
+   * host reports: a node is billed by its own size, so the price shown for the largest is an upper bound.
+   * `trustedNodes` counts vetted hosts (they also serve `<id>:trusted`).
+   */
   listModels() {
-    const byId = new Map<string, { id: string; nodes: number; available: number; created: number }>();
+    const byId = new Map<string, { id: string; nodes: number; available: number; trustedNodes: number; trustedAvailable: number; maxSizeBytes: number | null; created: number }>();
     for (const s of this.online()) {
       if (s.quarantined) continue;
       for (const m of s.models) {
-        const e = byId.get(m.id) ?? { id: m.id, nodes: 0, available: 0, created: Math.floor(Date.now() / 1000) };
+        const e = byId.get(m.id) ?? { id: m.id, nodes: 0, available: 0, trustedNodes: 0, trustedAvailable: 0, maxSizeBytes: null, created: Math.floor(Date.now() / 1000) };
+        const routable = s.isRoutable(m.id, this.cfg.requireVerified);
         e.nodes++;
-        if (s.isRoutable(m.id, this.cfg.requireVerified)) e.available++;
+        if (routable) e.available++;
+        if (s.trusted) {
+          e.trustedNodes++;
+          if (routable) e.trustedAvailable++;
+        }
+        if (m.sizeBytes && m.sizeBytes > (e.maxSizeBytes ?? 0)) e.maxSizeBytes = m.sizeBytes;
         byId.set(m.id, e);
       }
     }
     return [...byId.values()].sort((a, b) => a.id.localeCompare(b.id));
+  }
+
+  /** Operator vetting for the premium route. Persists, and applies to a connected session at once. */
+  async setTrusted(nodeId: string, trusted: boolean) {
+    await this.store.setNodeTrusted(nodeId, trusted);
+    await this.store.addNodeEvent(nodeId, trusted ? "trusted" : "untrusted");
+    const s = this.sessions.get(nodeId);
+    if (s) s.trusted = trusted;
+    log.info(trusted ? "node trusted" : "node untrusted", { nodeId });
+    this.emit("change");
   }
 
   // ── Health accounting ──
@@ -289,6 +319,7 @@ export class Registry extends EventEmitter {
     s.userId = auth.userId;
     s.verified = record?.verified ?? false;
     s.quarantined = record?.quarantined ?? false;
+    s.trusted = record?.trusted ?? false;
     s.tps = record?.tps ?? {};
     // Always re-verify on (re)connect: cheap, and the machine may have changed.
     s.nextBenchAt = 0;

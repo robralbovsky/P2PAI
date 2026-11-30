@@ -1,7 +1,16 @@
 // Landing: what VRAMGrid is, the live grid, a drop-in code sample, both sides of the marketplace, pricing.
 import Link from "next/link";
 import type { ReactNode } from "react";
-import { HOST_PAYOUT_SHARE, PRICE_TIERS, perMillionLabel } from "@p2pai/shared/pricing";
+import {
+  BATCH_PRICE_MULTIPLIER,
+  HOST_CREDIT_BONUS,
+  HOST_PAYOUT_SHARE,
+  PRICE_TIERS,
+  TRUSTED_HOST_SHARE,
+  TRUSTED_PRICE_MULTIPLIER,
+  TRUSTED_SUFFIX,
+  perMillionLabel,
+} from "@p2pai/shared/pricing";
 import { Card } from "@/components/ui";
 import { ApiSnippets } from "@/components/landing/api-snippets";
 import { GridStatusBar } from "@/components/landing/grid-status";
@@ -13,7 +22,9 @@ import { currentUser } from "@/lib/supabase/server";
 export const dynamic = "force-dynamic";
 
 const HOST_SHARE = `${Math.round(HOST_PAYOUT_SHARE * 100)}%`;
-const PACKS = PACK_IDS.map((id) => CREDIT_PACKS[id].label).join(" / ");
+const PACKS = `${CREDIT_PACKS[PACK_IDS[0]!].label}–${CREDIT_PACKS[PACK_IDS[PACK_IDS.length - 1]!].label}`;
+const BONUS = `${Math.round(HOST_CREDIT_BONUS * 100)}%`;
+const BATCH_OFF = `${Math.round((1 - BATCH_PRICE_MULTIPLIER) * 100)}%`;
 
 export default async function Home() {
   const user = await currentUser();
@@ -103,8 +114,8 @@ export default async function Home() {
             title="GPU owners: turn idle VRAM into income"
             points={[
               <>
-                <b className="font-medium text-zinc-200">Earn {HOST_SHARE} of revenue</b> on every token your machine generates, metered by the
-                orchestrator.
+                <b className="font-medium text-zinc-200">Earn {HOST_SHARE} of every paid token</b> your machine generates, metered by the
+                orchestrator. Take it as API credit with a {BONUS} bonus, or as cash once payouts open.
               </>,
               <>
                 <b className="font-medium text-zinc-200">Works with Ollama on macOS, Windows and Linux</b>, plus MLX, LM Studio and
@@ -126,7 +137,10 @@ export default async function Home() {
         {/* ── Pricing ── */}
         <section>
           <h2 className="mb-1 text-lg font-semibold">Pricing</h2>
-          <p className="mb-4 text-sm text-zinc-500">Per 1M tokens, by model size. Billed from your prepaid balance.</p>
+          <p className="mb-4 text-sm text-zinc-500">
+            Per 1M tokens, by model size (some community models have their own price, see <code className="font-mono">GET /v1/models</code>). Billed
+            from your prepaid balance.
+          </p>
           <Card className="overflow-x-auto">
             <table className="w-full text-sm">
               <thead className="border-b border-zinc-800 text-left text-xs uppercase tracking-wider text-zinc-500">
@@ -150,6 +164,16 @@ export default async function Home() {
               </tbody>
             </table>
           </Card>
+          <ul className="mt-3 space-y-1 text-sm text-zinc-500">
+            <li>
+              <b className="font-medium text-zinc-300">Batch API: {BATCH_OFF} off.</b> Upload a JSONL file to <code className="font-mono">/v1/batches</code>{" "}
+              (OpenAI format); results within 24 h, run on idle hosts.
+            </li>
+            <li>
+              <b className="font-medium text-zinc-300">Vetted hosts: add <code className="font-mono">{TRUSTED_SUFFIX}</code> to a model id</b> to run only on
+              identity-checked hosts with a long clean record, at {TRUSTED_PRICE_MULTIPLIER}x the price ({Math.round(TRUSTED_HOST_SHARE * 100)}% to the host).
+            </li>
+          </ul>
         </section>
       </div>
     </ModelProvider>

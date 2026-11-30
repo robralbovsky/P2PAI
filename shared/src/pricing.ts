@@ -8,13 +8,27 @@ export const MICROCENTS_PER_USD = 100_000_000;
 export const HOST_PAYOUT_SHARE = 0.8;
 /** Free credits every new account starts with ($1.00). Granted by supabase/migrations/003_starter_credits.sql. */
 export const STARTER_CREDIT_MICROCENTS = 100_000_000;
+/**
+ * Bonus a host gets for taking earnings as API credit instead of cash ($1 earned → $1.25 credit). The bonus
+ * is starter credit (never paid out again). Hard-coded as `avail / 4` in 005_host_earnings.sql; a test keeps them equal.
+ */
+export const HOST_CREDIT_BONUS = 0.25;
+/**
+ * Smallest cash payout. Stripe Connect charges per active account and per payout, so small payouts can cost
+ * more than they are worth; below this, earnings wait (or are converted to credit).
+ */
+export const MIN_CASH_PAYOUT_MICROCENTS = 25 * 100_000_000;
 
-export interface PriceTier {
+/** A per-token price. µ¢ per token == cents per 1M tokens (6 µ¢/token = $0.06 / 1M). */
+export interface ModelPrice {
+  promptMicrocentsPerToken: number;
+  completionMicrocentsPerToken: number;
+}
+
+export interface PriceTier extends ModelPrice {
   name: "small" | "medium" | "large";
   /** Upper bound on model weight size for this tier (bytes). */
   maxBytes: number;
-  promptMicrocentsPerToken: number;
-  completionMicrocentsPerToken: number;
 }
 
 export const PRICE_TIERS: PriceTier[] = [
@@ -29,6 +43,64 @@ export function tierFor(sizeBytes: number | null | undefined): PriceTier {
   return PRICE_TIERS.find((t) => sizeBytes <= t.maxBytes) ?? PRICE_TIERS[PRICE_TIERS.length - 1]!;
 }
 
+/** Operator price list (P2P_MODEL_PRICES): model id → price. Models not listed are priced by size tier. */
+export type ModelPriceOverrides = Readonly<Record<string, ModelPrice>>;
+
+/**
+ * Price of a model on the normal route. An override wins (set one for rare community fine-tunes that no
+ * data center serves, where there is no market price to undercut); otherwise the size tier of its weights.
+ */
+export function modelPrice(model: string, sizeBytes: number | null | undefined, overrides: ModelPriceOverrides = {}): ModelPrice {
+  const o = Object.hasOwn(overrides, model) ? overrides[model] : undefined;
+  if (o) return { promptMicrocentsPerToken: o.promptMicrocentsPerToken, completionMicrocentsPerToken: o.completionMicrocentsPerToken };
+  const t = tierFor(sizeBytes);
+  return { promptMicrocentsPerToken: t.promptMicrocentsPerToken, completionMicrocentsPerToken: t.completionMicrocentsPerToken };
+}
+
+/** Multiply a price, keeping it integral and never rounding a non-zero price down to free. */
+export function scalePrice(p: ModelPrice, factor: number): ModelPrice {
+  const s = (v: number) => (v === 0 ? 0 : Math.max(1, Math.round(v * factor)));
+  return { promptMicrocentsPerToken: s(p.promptMicrocentsPerToken), completionMicrocentsPerToken: s(p.completionMicrocentsPerToken) };
+}
+
+/** "USD per 1M tokens" (how prices are configured) → µ¢ per token. Must be a multiple of $0.01 / 1M. */
+export function perMillionUsdToMicrocents(usd: number): number | null {
+  const m = usd * 100;
+  if (!Number.isFinite(m) || m < 0 || Math.abs(m - Math.round(m)) > 1e-9) return null;
+  return Math.round(m);
+}
+
+/** OpenRouter-style price string: USD per single token, e.g. 6 µ¢ → "0.00000006". */
+export function usdPerTokenString(microcentsPerToken: number): string {
+  return (microcentsPerToken / MICROCENTS_PER_USD).toFixed(10).replace(/0+$/, "").replace(/\.$/, "");
+}
+
+// ── Premium route: `<model>:trusted` ──
+// Only hosts the operator has vetted (identity-checked through Stripe Connect, signed a no-logging agreement,
+// long uptime and clean benchmark history; flagged with POST /admin/nodes/:id/trust). Buyers pay double, hosts
+// keep 70% of it: 1.4x the normal per-token price, so the best hosts earn 1.75x more and the network 3x more.
+export const TRUSTED_SUFFIX = ":trusted";
+export const TRUSTED_PRICE_MULTIPLIER = 2;
+export const TRUSTED_HOST_SHARE = 0.7;
+
+/** Split a requested model id into the model hosts serve and the route. */
+export function parseModelRoute(requested: string): { model: string; trusted: boolean } {
+  const trusted = requested.endsWith(TRUSTED_SUFFIX) && requested.length > TRUSTED_SUFFIX.length;
+  return { model: trusted ? requested.slice(0, -TRUSTED_SUFFIX.length) : requested, trusted };
+}
+
+// ── Batch API: half price for work that may wait up to 24 h ──
+// It runs only on idle hosts, so it is revenue from hours that would otherwise earn nothing.
+export const BATCH_PRICE_MULTIPLIER = 0.5;
+
+/** The price a buyer pays and the share a host keeps, for one route. */
+export function routePrice(base: ModelPrice, route: { trusted: boolean; batch: boolean }): { price: ModelPrice; hostShare: number } {
+  let factor = 1;
+  if (route.trusted) factor *= TRUSTED_PRICE_MULTIPLIER;
+  if (route.batch) factor *= BATCH_PRICE_MULTIPLIER;
+  return { price: factor === 1 ? base : scalePrice(base, factor), hostShare: route.trusted ? TRUSTED_HOST_SHARE : HOST_PAYOUT_SHARE };
+}
+
 export interface Charge {
   /** What the buyer pays for this ledger row. */
   costMicrocents: number;
@@ -41,17 +113,19 @@ export interface Charge {
  * attempt); a failover host is still paid for re-processing the prompt — the network absorbs it.
  */
 export function priceAttempt(args: {
-  tier: PriceTier;
+  price: ModelPrice;
   promptTokens: number;
   completionTokens: number;
   billPrompt: boolean;
+  /** Share of the price the host keeps (default HOST_PAYOUT_SHARE). */
+  hostShare?: number;
 }): Charge {
-  const { tier, promptTokens, completionTokens, billPrompt } = args;
-  const prompt = promptTokens * tier.promptMicrocentsPerToken;
-  const completion = completionTokens * tier.completionMicrocentsPerToken;
+  const { price, promptTokens, completionTokens, billPrompt, hostShare = HOST_PAYOUT_SHARE } = args;
+  const prompt = promptTokens * price.promptMicrocentsPerToken;
+  const completion = completionTokens * price.completionMicrocentsPerToken;
   return {
     costMicrocents: (billPrompt ? prompt : 0) + completion,
-    payoutMicrocents: Math.floor((prompt + completion) * HOST_PAYOUT_SHARE),
+    payoutMicrocents: Math.floor((prompt + completion) * hostShare),
   };
 }
 

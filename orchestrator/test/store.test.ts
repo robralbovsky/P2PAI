@@ -148,6 +148,52 @@ function contract(name: string, setup: () => Promise<{ store: Store; fund: Fund;
       for (const v of Object.values(a)) assert.notEqual(typeof v, "bigint");
     });
 
+    it("stores batch files and batches, appends results atomically, and purges old data", async () => {
+      await store.createBatchFile({ id: "file-in", userId: U2, purpose: "batch", filename: "in.jsonl", content: "line1\n" });
+      await store.createBatchFile({ id: "file-out", userId: U2, purpose: "batch_output", filename: "out.jsonl", content: "" });
+      await store.createBatchFile({ id: "file-err", userId: U2, purpose: "batch_output", filename: "err.jsonl", content: "" });
+      assert.deepEqual(
+        (({ id, userId, purpose, filename, bytes }) => ({ id, userId, purpose, filename, bytes }))((await store.getBatchFile("file-in"))!),
+        { id: "file-in", userId: U2, purpose: "batch", filename: "in.jsonl", bytes: 6 },
+      );
+      assert.equal(await store.getBatchFileContent("file-in"), "line1\n");
+      assert.equal(await store.getBatchFile("nope"), null);
+
+      const expiresAt = new Date(Date.now() + 86_400_000).toISOString();
+      await store.createBatch({
+        id: "batch_1", userId: U2, apiKeyId: null, inputFileId: "file-in", outputFileId: "file-out", errorFileId: "file-err",
+        endpoint: "/v1/chat/completions", completionWindow: "24h", total: 3, metadata: { job: "nightly" }, expiresAt,
+      });
+      let b = (await store.getBatch("batch_1"))!;
+      assert.deepEqual([b.status, b.total, b.cursor, b.completed, b.failed, b.metadata, b.errors], ["in_progress", 3, 0, 0, 0, { job: "nightly" }, null]);
+      assert.equal(typeof b.inProgressAt, "string");
+      assert.deepEqual((await store.listActiveBatches()).map((x) => x.id), ["batch_1"]);
+
+      await store.recordBatchLine("batch_1", { cursor: 1, ok: true, line: '{"a":1}' });
+      await store.recordBatchLine("batch_1", { cursor: 2, ok: false, line: '{"b":2}' });
+      await store.recordBatchLine("batch_1", { cursor: 3, ok: true, line: '{"c":3}' });
+      b = (await store.getBatch("batch_1"))!;
+      assert.deepEqual([b.cursor, b.completed, b.failed], [3, 2, 1]);
+      assert.equal(await store.getBatchFileContent("file-out"), '{"a":1}\n{"c":3}\n');
+      assert.equal(await store.getBatchFileContent("file-err"), '{"b":2}\n');
+      assert.equal((await store.getBatchFile("file-out"))!.bytes, 16);
+
+      assert.equal(await store.setBatchStatus("batch_1", "cancelled", { onlyFrom: ["cancelling"] }), false, "guarded transition");
+      assert.equal(await store.setBatchStatus("batch_1", "failed", { errors: [{ code: "x", message: "y", line: 3 }], errorFileId: null, onlyFrom: ["in_progress"] }), true);
+      b = (await store.getBatch("batch_1"))!;
+      assert.deepEqual([b.status, b.errors, b.errorFileId, b.outputFileId], ["failed", [{ code: "x", message: "y", line: 3 }], null, "file-out"]);
+      assert.equal(typeof b.failedAt, "string");
+      assert.deepEqual(await store.listActiveBatches(), []);
+      assert.deepEqual((await store.listBatches(U2, 10)).map((x) => x.id), ["batch_1"]);
+      assert.deepEqual(await store.listBatches(U1, 10), []);
+
+      await store.deleteBatchFile("file-err");
+      assert.equal(await store.getBatchFile("file-err"), null);
+      assert.equal(await store.purgeBatchData(new Date(Date.now() - 60_000).toISOString()), 0, "nothing old yet");
+      assert.equal(await store.purgeBatchData(new Date(Date.now() + 60_000).toISOString()), 3, "the batch and its two files");
+      assert.equal(await store.getBatch("batch_1"), null);
+    });
+
     it("debits credit atomically, starter credit first, and may overdraw", async () => {
       const U3 = "33333333-3333-4333-8333-333333333333"; // no balance row
       assert.equal(await store.getCreditBalance(U3), null);

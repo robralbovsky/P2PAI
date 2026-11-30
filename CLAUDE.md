@@ -36,7 +36,7 @@ Read it before changing anything; update it when a decision changes.
 | `host-agent/`   | CLI run by hosts. Detects hardware, connects **outbound** over WebSocket (no open ports, NAT-safe), reports idle status, runs inference against a local backend. |
 | `web/`          | Next.js 16 + Tailwind 4 + Supabase Auth. Landing, Host dashboard, Buyer dashboard. Reads/writes Supabase directly under RLS. The service-role key is used only by the Stripe webhook (`lib/supabase/admin.ts`). |
 | `shared/`       | Wire protocol (zod), key/token generation + hashing (`@p2pai/shared/keys`, server-only), pricing (`@p2pai/shared/pricing`). One source of truth for every workspace. |
-| `supabase/migrations/` | Postgres schema + RLS, numbered and idempotent (`001_init.sql`, `002_stripe_credits.sql`, `003_starter_credits.sql`, `004_credit_spending.sql`), pasted into the Supabase SQL editor in order; the orchestrator never runs DDL. Tests apply every file. |
+| `supabase/migrations/` | Postgres schema + RLS, numbered and idempotent (`001_init.sql`, `002_stripe_credits.sql`, `003_starter_credits.sql`, `004_credit_spending.sql`, `005_host_earnings.sql`, `006_trusted_hosts_and_batches.sql`), pasted into the Supabase SQL editor in order; the orchestrator never runs DDL. Tests apply every file. |
 
 ### Key decisions (and why)
 1. **TypeScript everywhere (Node ≥ 22.13).** One language, one toolchain, shared protocol types.
@@ -90,7 +90,7 @@ Read it before changing anything; update it when a decision changes.
     the agent accepts either. Dashboard snippets are pure functions in `web/lib/snippets.ts` (unit-tested).
 
 14. **Credits only go up through one function.** Stripe Checkout (`web/app/api/stripe/*`): the checkout route takes
-    the user from the Supabase session and the Price from env (`STRIPE_PRICE_5`/`_10`; the client sends only a pack id).
+    the user from the Supabase session and the Price from env (`STRIPE_PRICE_<pack>`: 5, 10, 25, 50, 100; a pack is offered only if its env var is set; the client sends only a pack id).
     The webhook verifies the signature over the raw body, credits only paid USD sessions whose `metadata.credits_cents`
     is a known pack and ≤ `amount_total` (`web/lib/stripe-credit.ts`), and calls `credit_user_from_stripe()` with the
     service role. That function is `security definer`, executable by `service_role` only, and idempotent on the
@@ -107,9 +107,23 @@ Read it before changing anything; update it when a decision changes.
     cashed out through a host the same person owns. A buyer routed to a node they own pays 0 and the node earns 0. Overdraft is
     bounded by what in-flight requests cost (no reservation yet): per-key rate limits / spend caps will tighten it.
 
+16. **Revenue levers live in `shared/src/pricing.ts`, priced in one place (`modelPrice` → `routePrice` → `priceAttempt`).**
+    - Per-model prices: `P2P_MODEL_PRICES` (USD per 1M, parsed in `config.ts`) overrides the size tier for that model id.
+      `/v1/models` shows each model's price in OpenRouter's `pricing` format (USD per token strings, the most any host charges).
+    - Premium route `<model>:trusted` (`parseModelRoute`): only nodes the operator flagged (`POST /admin/nodes/:id/trust`,
+      `nodes.trusted`), at `TRUSTED_PRICE_MULTIPLIER` (2x) with `TRUSTED_HOST_SHARE` (70%) to the host.
+    - Batch API (`api/batches.ts` + `inference/batch-runner.ts`): OpenAI-compatible `/v1/files` + `/v1/batches`, at
+      `BATCH_PRICE_MULTIPLIER` (0.5x), idle nodes only (`RouteFilter.idleOnly`), never queued ahead of interactive traffic.
+      One line at a time per batch, cursor stored with each result line (resumes after restart; at-least-once).
+      Waiting for capacity writes nothing. Files are capped and purged after `P2P_BATCH_RETENTION_MS` for the free-tier DB.
+    - Host earnings → API credit (`005_host_earnings.sql`, `convert_host_earnings()`): principal as bought credit, the
+      `HOST_CREDIT_BONUS` (25%) as starter credit so it can never be paid out again. Cash payouts (not built) must subtract
+      `host_credit_conversions` and respect `MIN_CASH_PAYOUT_MICROCENTS` ($25): Stripe Connect charges the platform
+      $2 per monthly active account + 0.25% + 25c per payout when the platform handles pricing.
+
 ### Request lifecycle
-1. Buyer sends `POST /v1/chat/completions` with `Authorization: Bearer <api key>` (stored as SHA-256). Unknown
-   model → 404; balance ≤ 0 → 402 `insufficient_quota`.
+1. Buyer sends `POST /v1/chat/completions` with `Authorization: Bearer <api key>` (stored as SHA-256). A `:trusted`
+   suffix restricts routing to vetted nodes. Unknown model → 404; balance ≤ 0 → 402 `insufficient_quota`.
 2. Router picks a node: online, authenticated, verified, idle, not in cooldown/quarantine, has the
    model, has a free slot → least active jobs, then highest measured tok/s. If all are busy, waits up
    to `P2P_QUEUE_TIMEOUT_MS`.
@@ -197,7 +211,11 @@ from `.env` are seeded as secrets of the user `local-dev`.
 | `NEXT_PUBLIC_SUPABASE_URL` / `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` | — | `web/.env.local`; anon key also accepted as `NEXT_PUBLIC_SUPABASE_ANON_KEY` |
 | `NEXT_PUBLIC_ORCHESTRATOR_URL` | `http://localhost:8787` | `web/.env.local`; shown in curl and host setup commands |
 | `STRIPE_SECRET_KEY` / `STRIPE_WEBHOOK_SECRET` | — | Web (server-only): create Checkout Sessions / verify webhook signatures |
-| `STRIPE_PRICE_5` / `STRIPE_PRICE_10` | — | Web (server-only): Stripe Price ids for the $5 / $10 one-time credit packs |
+| `STRIPE_PRICE_5` / `_10` / `_25` / `_50` / `_100` | — | Web (server-only): Stripe Price ids for the one-time credit packs; unset = pack not offered |
+| `P2P_MODEL_PRICES` | — | JSON, model id → `{"prompt": usd, "completion": usd}` per 1M tokens (multiples of $0.01); overrides size tiers |
+| `P2P_BATCH_MAX_FILE_BYTES` / `P2P_BATCH_MAX_REQUESTS` | `5242880` / `10000` | Batch API input limits |
+| `P2P_BATCH_CONCURRENCY` | `2` | Batches worked on at once (one line at a time each) |
+| `P2P_BATCH_RETENTION_MS` | `604800000` | Batches and batch files are deleted after 7 days (free-tier DB size) |
 | `SUPABASE_SERVICE_ROLE_KEY` | — | Web (server-only): used only by the Stripe webhook to call `credit_user_from_stripe()` |
 
 ## 5. Roadmap
@@ -232,8 +250,12 @@ balance enforcement, daily ledger roll-ups (free-tier DB size), canonical model 
   balance and Buy Credits panel.
 - ✅ Orchestrator spends credit: 402 at zero, per-attempt debit, starter credit and self-routed work never paid out
   (`004_credit_spending.sql`). Next: per-key rate limits / spend caps to bound concurrent overdraft.
+- ✅ Revenue: $25/$50/$100 packs ($25 featured), host earnings → credit with 25% bonus (`005`), per-model price overrides
+  and OpenRouter-style pricing in `/v1/models`, `:trusted` premium route, half-price Batch API (`006`).
+  Next: auto top-up (saved card, off-session charge), host vetting flow behind `trust`, batch progress on the dashboard.
 - Web on Vercel Hobby. Stripe Connect Express onboarding for hosts;
-  scheduled payout job from the ledger (min payout threshold, holdback for fraud window).
+  scheduled payout job from the ledger (`MIN_CASH_PAYOUT_MICROCENTS`, holdback for fraud window, minus credit conversions).
+  Consider letting Stripe handle pricing for connected accounts (no platform Connect fees) instead of the $2/active-account plan.
 - Signed agent releases (single binary, macOS launchd plist for auto-start), auto-update channel.
 - OpenRouter provider listing: uptime, latency and throughput metrics endpoint.
 

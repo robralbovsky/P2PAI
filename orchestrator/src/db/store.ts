@@ -17,7 +17,9 @@ export type NodeEventType =
   | "unquarantined"
   | "bench_passed"
   | "bench_failed"
-  | "auth_failed";
+  | "auth_failed"
+  | "trusted"
+  | "untrusted";
 
 export interface NodeRecord {
   id: string;
@@ -35,6 +37,8 @@ export interface NodeRecord {
   verifiedAt: string | null;
   quarantined: boolean;
   quarantineReason: string | null;
+  /** Vetted by the operator for the premium `<model>:trusted` route. */
+  trusted: boolean;
   /** Best observed server-side tok/s per model id. */
   tps: Record<string, number>;
 }
@@ -125,6 +129,66 @@ export interface BenchmarkInput {
   ceilingTps: number | null;
 }
 
+// ── Batch API (OpenAI-compatible /v1/files + /v1/batches) ──
+
+export type BatchFilePurpose = "batch" | "batch_output";
+
+export interface BatchFileRecord {
+  id: string;
+  userId: string;
+  purpose: BatchFilePurpose;
+  filename: string;
+  bytes: number;
+  createdAt: string;
+}
+
+export type BatchStatus = "validating" | "in_progress" | "finalizing" | "completed" | "failed" | "expired" | "cancelling" | "cancelled";
+
+/** Which timestamp column a status change stamps. */
+export const BATCH_STATUS_AT: Partial<Record<BatchStatus, string>> = {
+  in_progress: "in_progress_at",
+  finalizing: "finalizing_at",
+  completed: "completed_at",
+  failed: "failed_at",
+  expired: "expired_at",
+  cancelling: "cancelling_at",
+  cancelled: "cancelled_at",
+};
+
+export interface BatchError {
+  code: string;
+  message: string;
+  line?: number | null;
+}
+
+export interface BatchRecord {
+  id: string;
+  userId: string;
+  apiKeyId: string | null;
+  inputFileId: string;
+  outputFileId: string | null;
+  errorFileId: string | null;
+  endpoint: string;
+  completionWindow: string;
+  status: BatchStatus;
+  total: number;
+  completed: number;
+  failed: number;
+  /** Index of the next input line to run (lines before it have a result in the output or error file). */
+  cursor: number;
+  metadata: Record<string, string> | null;
+  errors: BatchError[] | null;
+  createdAt: string;
+  expiresAt: string;
+  inProgressAt: string | null;
+  finalizingAt: string | null;
+  completedAt: string | null;
+  failedAt: string | null;
+  expiredAt: string | null;
+  cancellingAt: string | null;
+  cancelledAt: string | null;
+}
+
 export interface Store {
   readonly kind: "sqlite" | "postgres";
   init(): Promise<void>;
@@ -142,6 +206,7 @@ export interface Store {
   setNodeVerified(id: string, verified: boolean): Promise<void>;
   setNodeQuarantine(id: string, quarantined: boolean, reason: string | null): Promise<void>;
   setNodeTps(id: string, model: string, tps: number): Promise<void>;
+  setNodeTrusted(id: string, trusted: boolean): Promise<void>;
   listNodes(): Promise<NodeRecord[]>;
   markAllNodesOffline(): Promise<number>;
   addNodeEvent(nodeId: string, type: NodeEventType, detail?: Record<string, unknown>): Promise<void>;
@@ -180,4 +245,43 @@ export interface Store {
    * it, see splitDebit), or null if the user has no balance row (nothing is debited).
    */
   debitCredits(userId: string, microcents: number): Promise<CreditBalance | null>;
+
+  // Batch API. Files hold JSONL text (capped by P2P_BATCH_MAX_FILE_BYTES) and are purged after
+  // P2P_BATCH_RETENTION_MS to stay inside the free-tier database size.
+  createBatchFile(f: { id: string; userId: string; purpose: BatchFilePurpose; filename: string; content: string }): Promise<void>;
+  getBatchFile(id: string): Promise<BatchFileRecord | null>;
+  getBatchFileContent(id: string): Promise<string | null>;
+  deleteBatchFile(id: string): Promise<void>;
+  /** Creates the batch in `in_progress`. */
+  createBatch(b: {
+    id: string;
+    userId: string;
+    apiKeyId: string | null;
+    inputFileId: string;
+    outputFileId: string;
+    errorFileId: string;
+    endpoint: string;
+    completionWindow: string;
+    total: number;
+    metadata: Record<string, string> | null;
+    expiresAt: string;
+  }): Promise<void>;
+  getBatch(id: string): Promise<BatchRecord | null>;
+  /** Newest first. */
+  listBatches(userId: string, limit: number): Promise<BatchRecord[]>;
+  /** Batches the runner still has to work on (`in_progress` or `cancelling`), oldest first. */
+  listActiveBatches(): Promise<BatchRecord[]>;
+  /**
+   * Move a batch to `status` and stamp its `<status>_at` time. With `onlyFrom`, nothing changes unless the
+   * batch is currently in one of those statuses; returns whether it changed.
+   */
+  setBatchStatus(
+    id: string,
+    status: BatchStatus,
+    extra?: { errors?: BatchError[] | null; outputFileId?: string | null; errorFileId?: string | null; onlyFrom?: BatchStatus[] },
+  ): Promise<boolean>;
+  /** Append one result line to the output (ok) or error file and advance the cursor, in one atomic step. */
+  recordBatchLine(id: string, r: { cursor: number; ok: boolean; line: string }): Promise<void>;
+  /** Delete finished batches and all batch files created before `beforeIso`. Returns rows deleted. */
+  purgeBatchData(beforeIso: string): Promise<number>;
 }

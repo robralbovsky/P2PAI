@@ -256,7 +256,7 @@ Production behaviour:
    | `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` | `sb_publishable_...` (or `NEXT_PUBLIC_SUPABASE_ANON_KEY` on older projects) |
    | `NEXT_PUBLIC_ORCHESTRATOR_URL` | `https://api.YOURDOMAIN.com`. Use the `https://` form: the Host Dashboard converts it to `wss://` for the agent's `--orchestrator` flag, and the buyer curl and SDK snippets keep `https://`. |
    | `NEXT_PUBLIC_AGENT_REPO_URL` | optional; defaults to this repo |
-   | `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, `STRIPE_PRICE_5`, `STRIPE_PRICE_10`, `SUPABASE_SERVICE_ROLE_KEY` | for credit packs, see [Stripe credit packs](#stripe-credit-packs) below. Server-only: never prefix them with `NEXT_PUBLIC_`. |
+   | `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, `STRIPE_PRICE_5` … `STRIPE_PRICE_100`, `SUPABASE_SERVICE_ROLE_KEY` | for credit packs, see [Stripe credit packs](#stripe-credit-packs) below. Server-only: never prefix them with `NEXT_PUBLIC_`. |
 
    The Supabase service-role / secret key is used by one route only, the Stripe webhook, to call
    `credit_user_from_stripe()`. Every dashboard query still runs under the signed-in user's RLS session.
@@ -269,14 +269,16 @@ To check the same build locally: `npm ci && npm run build -w web`.
 
 ### Stripe credit packs
 
-Buyers prepay with Stripe Checkout: **$5** and **$10** packs on the Buyer Dashboard. Stripe has no monthly fee; it
-takes its standard per-payment fee from each purchase. Do everything in **test mode** first.
+Buyers prepay with Stripe Checkout: **$5, $10, $25, $50 and $100** packs on the Buyer Dashboard ($25 is highlighted).
+Stripe has no monthly fee; it takes about 2.9% + 30¢ from each purchase, which is ~45% of the network's margin on a
+$5 pack but ~17% on $100, so larger packs are worth offering. A pack appears only if its `STRIPE_PRICE_*` is set.
+Do everything in **test mode** first.
 
 1. **Schema:** paste [`supabase/migrations/002_stripe_credits.sql`](supabase/migrations/002_stripe_credits.sql) into
    Supabase → SQL Editor → Run (after `001_init.sql`; safe to re-run). It adds `credit_balances` (micro-cents),
    `stripe_payments` (one row per Checkout Session) and `credit_user_from_stripe()`, which only the service role can call.
-2. **Prices:** Stripe Dashboard → Product catalog → Add product, e.g. "p2pAI credits", with two **one-time** USD prices:
-   $5.00 and $10.00. Copy their ids (`price_...`) into `STRIPE_PRICE_5` and `STRIPE_PRICE_10`.
+2. **Prices:** Stripe Dashboard → Product catalog → Add product, e.g. "p2pAI credits", with **one-time** USD prices of
+   exactly $5, $10, $25, $50 and $100. Copy their ids (`price_...`) into `STRIPE_PRICE_5`, `_10`, `_25`, `_50`, `_100`.
 3. **API key:** Developers → API keys → Secret key (`sk_test_...`) → `STRIPE_SECRET_KEY`.
 4. **Webhook:** Developers → Webhooks → Add destination → endpoint `https://YOUR-APP.vercel.app/api/stripe/webhook`,
    events `checkout.session.completed` and `checkout.session.async_payment_succeeded`. Copy its signing secret
@@ -310,6 +312,31 @@ whenever you re-run 003). The orchestrator refuses to start against a database w
 
 In SQLite mode (local dev) the dev user starts with $100 of bought credit. Users you mint with `npm run key:create`
 start at $0, so their requests get 402 until they have a balance.
+
+### Host earnings as API credit
+
+Run [`005_host_earnings.sql`](supabase/migrations/005_host_earnings.sql). The Host Dashboard then shows earnings available to
+convert and a **Convert to API credit (+25%)** button: $1.00 earned becomes $1.25 of credit. The $1.00 is bought credit; the
+$0.25 bonus is starter credit (spendable, never paid out again). Cash payouts (Stripe Connect) are not built yet; when they
+are, they start at $25, because Stripe Connect charges the platform $2 per monthly active account plus 0.25% + 25¢ per payout.
+
+### Per-model prices, vetted hosts, Batch API
+
+Run [`006_trusted_hosts_and_batches.sql`](supabase/migrations/006_trusted_hosts_and_batches.sql).
+
+- **Per-model prices.** By default a model is priced by its weight size. Set your own price for a model (for example a
+  rare community fine-tune nobody else serves) in the root `.env`, in USD per 1M tokens:
+  `P2P_MODEL_PRICES={"my-org/rare-70b": {"prompt": 0.5, "completion": 1.5}}`. `GET /v1/models` shows every model's price in
+  OpenRouter's `pricing` format, plus `p2p.batch_pricing`.
+- **Vetted hosts (`:trusted`).** After vetting a host, flag its node:
+  `curl -X POST -H "Authorization: Bearer $P2P_ADMIN_TOKEN" http://localhost:8787/admin/nodes/<node-id>/trust` (`/untrust` to undo).
+  Buyers then request `<model>:trusted` (for example `llama3.2:3b:trusted`) to run only on flagged nodes, at 2x the price;
+  the host keeps 70%. Vetting itself (identity check, agreement, uptime record) is your process; the code only routes and prices.
+- **Batch API.** OpenAI-compatible: upload a JSONL file to `POST /v1/files` (`purpose=batch`), then
+  `POST /v1/batches` with `endpoint: "/v1/chat/completions"` and `completion_window: "24h"`. It costs half the normal
+  price and runs only on idle hosts. Poll `GET /v1/batches/:id`, download `GET /v1/files/:output_file_id/content`, or
+  `POST /v1/batches/:id/cancel`. Works with the OpenAI SDKs' `files.create` / `batches.create`. Limits: 5 MB and 10,000
+  requests per file; batches and files are deleted after 7 days.
 
 ---
 
@@ -396,7 +423,8 @@ file in `supabase/migrations/` exactly as written, so you don't need a Supabase 
 | Failover | First-token and stall timeouts. If a node disconnects or errors, the request moves to another node and continues from the text already delivered (up to 3 attempts). If the client disconnects, the job is cancelled on the node. |
 | Health | WebSocket pings, 10 s heartbeats, 35 s dead-node detection. Repeated failures put a node in cooldown, which ends automatically. Agents reconnect with backoff and jitter. On boot, the orchestrator cleans up state left by the previous run. Graceful SIGTERM drain. `/health` checks the DB. |
 | Verification | Nonce-echo benchmark. tok/s is measured by the orchestrator, not reported by the host. Bandwidth-ceiling spoof detection, which quarantines the node. Re-verification every 6 h and whenever the node's model list changes. |
-| Billing | Stripe Checkout prepaid packs ($5, $10). Signed webhook, idempotent `credit_user_from_stripe()`, balance in `credit_balances` (micro-cents). |
+| Billing | Stripe Checkout prepaid packs ($5 to $100). Signed webhook, idempotent `credit_user_from_stripe()`, balance in `credit_balances` (micro-cents). Per-attempt debit, 402 at zero, starter credit never paid out. Hosts can convert earnings to credit (+25%). |
+| Pricing | Size tiers, per-model overrides (`P2P_MODEL_PRICES`), `:trusted` premium route (2x, 70% to host), Batch API at half price on idle hosts. |
 | Ledger | `usage_ledger`: one row per node attempt, with buyer cost and host payout in micro-cents. The usage counts that hosts report are capped by what the orchestrator can bound, and both the reported and credited counts are stored. SQLite or Postgres. |
 | Host agent | Detects chip, RAM and GPU. Reads macOS idle time and battery state, and Windows idle time. Backends: Ollama, any OpenAI-compatible server (MLX, LM Studio, llama.cpp) and mock. Graceful drain on Ctrl+C. |
 

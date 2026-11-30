@@ -3,6 +3,7 @@
 // only its SHA-256 hash is stored. The insert runs under the user's session, so RLS guarantees
 // the token can only be created for the signed-in user.
 import { revalidatePath } from "next/cache";
+import { redirect } from "next/navigation";
 import { generateJoinToken as makeToken } from "@p2pai/shared/keys";
 import { requireUser } from "@/lib/supabase/server";
 
@@ -38,4 +39,21 @@ export async function revokeJoinToken(form: FormData) {
   const id = String(form.get("id") ?? "");
   if (id) await supabase.from("join_tokens").update({ revoked_at: new Date().toISOString() }).eq("id", id);
   revalidatePath("/host");
+}
+
+/**
+ * Turn all available earnings into API credit (+25% bonus, see 005_host_earnings.sql). The database
+ * function works out the amount itself from the ledger; nothing about the amount comes from the browser.
+ */
+export async function convertEarnings() {
+  const { supabase, user } = await requireUser("/host");
+  const { data, error } = await supabase.rpc("convert_host_earnings");
+  if (error) {
+    console.error(`[host/convert] user=${user.id}: ${error.message}`);
+    redirect("/host?converted=error");
+  }
+  const row = (Array.isArray(data) ? data[0] : data) as { credit_microcents?: number | string } | undefined;
+  revalidatePath("/host");
+  revalidatePath("/buyer");
+  redirect(`/host?converted=${Number(row?.credit_microcents ?? 0)}`);
 }

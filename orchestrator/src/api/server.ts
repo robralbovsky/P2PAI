@@ -5,6 +5,7 @@ import type { Store } from "../db/store";
 import { log } from "../log";
 import type { Registry } from "../nodes/registry";
 import type { AdminApi } from "./admin";
+import type { BatchApi } from "./batches";
 import { HttpError, corsHeaders, proxyInfo, sendError, sendJson } from "./http-util";
 import type { OpenAiApi } from "./openai";
 
@@ -12,6 +13,7 @@ export interface HttpDeps {
   registry: Registry;
   openai: OpenAiApi;
   admin: AdminApi;
+  batches: BatchApi;
   store: Store;
   cfg: Pick<Config, "corsOrigins" | "trustProxy" | "healthDbTimeoutMs">;
 }
@@ -45,7 +47,7 @@ export async function checkDb(store: Store, timeoutMs: number): Promise<{ ok: tr
 }
 
 export function createHttpServer(deps: HttpDeps): HttpServer {
-  const { registry, openai, admin, store, cfg } = deps;
+  const { registry, openai, admin, batches, store, cfg } = deps;
   const startedAt = Date.now();
   const state: ServerState = { draining: false, inflight: 0 };
 
@@ -90,6 +92,7 @@ export function createHttpServer(deps: HttpDeps): HttpServer {
           state.inflight--;
         }
       }
+      if (await batches.handle(req, res, url, state.draining)) return;
       if (await admin.handle(req, res, url)) return;
       throw new HttpError(404, `Unknown route ${method} ${url.pathname}`, "invalid_request_error", "not_found");
     } catch (err) {

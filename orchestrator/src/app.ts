@@ -6,8 +6,10 @@ import { createStore } from "./db";
 import { SqliteStore } from "./db/sqlite";
 import type { Store } from "./db/store";
 import { AdminApi } from "./api/admin";
+import { BatchApi } from "./api/batches";
 import { OpenAiApi } from "./api/openai";
 import { createHttpServer } from "./api/server";
+import { BatchRunner } from "./inference/batch-runner";
 import { Dispatcher } from "./inference/dispatcher";
 import { log } from "./log";
 import { Registry } from "./nodes/registry";
@@ -57,14 +59,20 @@ export async function startOrchestrator(cfg: Config, store: Store = createStore(
   const registry = new Registry(store, cfg);
   const verifier = new Verifier(store, registry, cfg);
   const dispatcher = new Dispatcher(store, registry, verifier, cfg);
+  const openai = new OpenAiApi(store, registry, dispatcher, cfg);
+  const batchRunner = new BatchRunner(store, openai, cfg);
   const server = createHttpServer({
     registry,
-    openai: new OpenAiApi(store, registry, dispatcher, cfg),
+    openai,
     admin: new AdminApi(store, registry, cfg),
+    batches: new BatchApi(store, openai, cfg, () => batchRunner.kick()),
     store,
     cfg,
   });
   verifier.start();
+  batchRunner.start();
+  // A host becoming idle may unblock batch work, so look right away instead of on the next tick.
+  registry.on("change", () => batchRunner.kick());
 
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
@@ -95,6 +103,7 @@ export async function startOrchestrator(cfg: Config, store: Store = createStore(
     (stopping ??= (async () => {
       server.state.draining = true;
       verifier.stop();
+      await batchRunner.stop(); // in-flight batch lines are aborted and run again after the restart
       const closed = new Promise<void>((r) => server.close(() => r())); // stop accepting connections
       server.closeIdleConnections();
       const deadline = Date.now() + cfg.shutdownGraceMs;

@@ -1,10 +1,10 @@
 // Host Earnings Dashboard: enroll machines, watch them live, see tokens served and earnings.
-import { formatUsd } from "@p2pai/shared/pricing";
+import { HOST_CREDIT_BONUS, MIN_CASH_PAYOUT_MICROCENTS, formatUsd } from "@p2pai/shared/pricing";
 import { AutoRefresh, SubmitButton } from "@/components/client";
 import { Badge, Card, Empty, Notice, SectionTitle, Stat, fmtInt, td, th, timeAgo } from "@/components/ui";
 import { AGENT_REPO_URL, ORCHESTRATOR_WS_URL } from "@/lib/env";
 import { requireUser } from "@/lib/supabase/server";
-import { revokeJoinToken } from "./actions";
+import { convertEarnings, revokeJoinToken } from "./actions";
 import { JoinTokenPanel } from "./join-token-panel";
 
 export const dynamic = "force-dynamic";
@@ -50,9 +50,10 @@ function status(n: NodeRow) {
   return n.verified ? <Badge tone="green">online · verified</Badge> : <Badge tone="amber">online · verifying</Badge>;
 }
 
-export default async function HostDashboard() {
+export default async function HostDashboard({ searchParams }: { searchParams: Promise<{ converted?: string | string[] }> }) {
   const { supabase } = await requireUser("/host");
-  const [nodesRes, statsRes, tokensRes] = await Promise.all([
+  const converted = (await searchParams).converted;
+  const [nodesRes, statsRes, tokensRes, earningsRes] = await Promise.all([
     supabase
       .from("nodes")
       .select("id, name, online, last_seen_at, verified, quarantined, quarantine_reason, hardware, models, tps")
@@ -63,7 +64,14 @@ export default async function HostDashboard() {
       .select("id, token_prefix, label, created_at, expires_at, revoked_at, last_used_at, use_count")
       .order("created_at", { ascending: false })
       .limit(20),
+    supabase.rpc("host_earnings"),
   ]);
+  const earningsRow = (Array.isArray(earningsRes.data) ? earningsRes.data[0] : earningsRes.data) as
+    | { earned_microcents: number | string; converted_microcents: number | string; available_microcents: number | string }
+    | undefined;
+  const available = Number(earningsRow?.available_microcents ?? 0);
+  const convertedTotal = Number(earningsRow?.converted_microcents ?? 0);
+  const bonusPct = Math.round(HOST_CREDIT_BONUS * 100);
   const error = nodesRes.error ?? statsRes.error ?? tokensRes.error;
   const nodes = (nodesRes.data ?? []) as NodeRow[];
   const stats = new Map(((statsRes.data ?? []) as StatRow[]).map((s) => [s.node_id, s]));
@@ -89,8 +97,38 @@ export default async function HostDashboard() {
         <Stat label="Machines" value={nodes.length} hint={`${onlineCount} online`} />
         <Stat label="Jobs served" value={fmtInt(totals.jobs)} />
         <Stat label="Tokens served" value={fmtInt(totals.tokens)} hint="prompt + completion" />
-        <Stat label="Estimated earnings" value={formatUsd(totals.payout)} hint="accrued, payouts in Phase 3" />
+        <Stat label="Estimated earnings" value={formatUsd(totals.payout)} hint="accrued from paid credit" />
       </div>
+
+      <section>
+        <SectionTitle
+          title="Use your earnings"
+          subtitle={`Take them as API credit with a ${bonusPct}% bonus, now. Cash payouts (Stripe Connect) start at ${formatUsd(MIN_CASH_PAYOUT_MICROCENTS)}.`}
+        />
+        {converted === "error" ? <Notice tone="red">Could not convert your earnings. Has supabase/migrations/005_host_earnings.sql been applied?</Notice> : null}
+        {typeof converted === "string" && converted !== "error" && Number(converted) > 0 ? (
+          <Notice tone="green">Added {formatUsd(Number(converted))} of API credit to your account. Spend it from the API dashboard.</Notice>
+        ) : null}
+        {earningsRes.error ? (
+          <Notice tone="red">Could not load your earnings: {earningsRes.error.message}. Has supabase/migrations/005_host_earnings.sql been applied?</Notice>
+        ) : (
+          <Card className="mt-3 flex flex-wrap items-center justify-between gap-4 p-5">
+            <div>
+              <div className="text-sm text-zinc-400">Available to convert</div>
+              <div className="text-2xl font-semibold tabular-nums text-zinc-100">{formatUsd(available)}</div>
+              <div className="mt-1 text-xs text-zinc-500">
+                Becomes {formatUsd(available + Math.floor(available * HOST_CREDIT_BONUS))} of API credit
+                {convertedTotal > 0 ? ` · ${formatUsd(convertedTotal)} converted so far` : ""}. The bonus part can be spent but is not paid out again.
+              </div>
+            </div>
+            {available > 0 ? (
+              <form action={convertEarnings}>
+                <SubmitButton pendingText="Converting…">Convert to API credit (+{bonusPct}%)</SubmitButton>
+              </form>
+            ) : null}
+          </Card>
+        )}
+      </section>
 
       <section>
         <SectionTitle title="Connect a machine" subtitle="Generate a join token and run the command on the Mac or PC you want to share." />

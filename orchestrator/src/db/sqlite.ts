@@ -3,8 +3,14 @@
 import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { BATCH_STATUS_AT } from "./store";
 import type {
   ApiKeyRecord,
+  BatchError,
+  BatchFilePurpose,
+  BatchFileRecord,
+  BatchRecord,
+  BatchStatus,
   CreditBalance,
   BenchmarkInput,
   JoinTokenRecord,
@@ -127,6 +133,41 @@ CREATE TABLE IF NOT EXISTS usage_ledger (
   error TEXT,
   created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS batch_files (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL,
+  purpose TEXT NOT NULL,
+  filename TEXT NOT NULL,
+  bytes INTEGER NOT NULL,
+  content TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS batches (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL,
+  api_key_id TEXT,
+  input_file_id TEXT NOT NULL,
+  output_file_id TEXT,
+  error_file_id TEXT,
+  endpoint TEXT NOT NULL,
+  completion_window TEXT NOT NULL,
+  status TEXT NOT NULL,
+  total INTEGER NOT NULL,
+  completed INTEGER NOT NULL DEFAULT 0,
+  failed INTEGER NOT NULL DEFAULT 0,
+  cursor INTEGER NOT NULL DEFAULT 0,
+  metadata_json TEXT,
+  errors_json TEXT,
+  created_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  in_progress_at TEXT,
+  finalizing_at TEXT,
+  completed_at TEXT,
+  failed_at TEXT,
+  expired_at TEXT,
+  cancelling_at TEXT,
+  cancelled_at TEXT
+);
 CREATE TABLE IF NOT EXISTS credit_balances (
   user_id TEXT PRIMARY KEY,
   balance_microcents INTEGER NOT NULL DEFAULT 0,
@@ -137,7 +178,7 @@ CREATE TABLE IF NOT EXISTS credit_balances (
 
 /** Columns added in Phase 2 — applied to dev databases created by Phase 1. */
 const PHASE2_COLUMNS: Record<string, Record<string, string>> = {
-  nodes: { user_id: "TEXT" },
+  nodes: { user_id: "TEXT", trusted: "INTEGER NOT NULL DEFAULT 0" },
   api_keys: { user_id: "TEXT", key_prefix: "TEXT", revoked_at: "TEXT", last_used_at: "TEXT" },
   requests: { user_id: "TEXT", cost_microcents: "INTEGER NOT NULL DEFAULT 0" },
 };
@@ -148,6 +189,8 @@ CREATE INDEX IF NOT EXISTS node_events_node ON node_events(node_id, id);
 CREATE INDEX IF NOT EXISTS requests_created ON requests(created_at);
 CREATE INDEX IF NOT EXISTS usage_request ON usage_ledger(request_id);
 CREATE INDEX IF NOT EXISTS usage_node ON usage_ledger(node_id, created_at);
+CREATE INDEX IF NOT EXISTS batches_user ON batches(user_id, created_at);
+CREATE INDEX IF NOT EXISTS batches_status ON batches(status, created_at);
 `;
 
 export class SqliteStore implements Store {
@@ -203,6 +246,7 @@ export class SqliteStore implements Store {
       verifiedAt: str(r.verified_at),
       quarantined: r.quarantined === 1,
       quarantineReason: str(r.quarantine_reason),
+      trusted: r.trusted === 1,
       tps: parse<Record<string, number>>(r.tps_json, {}),
     };
   }
@@ -241,6 +285,9 @@ export class SqliteStore implements Store {
   }
   async setNodeQuarantine(id: string, quarantined: boolean, reason: string | null) {
     this.run("UPDATE nodes SET quarantined = ?, quarantine_reason = ? WHERE id = ?", quarantined ? 1 : 0, reason, id);
+  }
+  async setNodeTrusted(id: string, trusted: boolean) {
+    this.run("UPDATE nodes SET trusted = ? WHERE id = ?", trusted ? 1 : 0, id);
   }
   async setNodeTps(id: string, model: string, tps: number) {
     const node = await this.getNode(id);
@@ -402,6 +449,131 @@ export class SqliteStore implements Store {
        ON CONFLICT (user_id) DO UPDATE SET balance_microcents = excluded.balance_microcents, promo_microcents = excluded.promo_microcents, updated_at = excluded.updated_at`,
       userId, c.balanceMicrocents, Math.min(c.promoMicrocents, c.balanceMicrocents), now(),
     );
+  }
+
+  // ── Batch API ──
+  private toBatch(r: Row): BatchRecord {
+    return {
+      id: String(r.id),
+      userId: String(r.user_id),
+      apiKeyId: str(r.api_key_id),
+      inputFileId: String(r.input_file_id),
+      outputFileId: str(r.output_file_id),
+      errorFileId: str(r.error_file_id),
+      endpoint: String(r.endpoint),
+      completionWindow: String(r.completion_window),
+      status: r.status as BatchStatus,
+      total: Number(r.total),
+      completed: Number(r.completed),
+      failed: Number(r.failed),
+      cursor: Number(r.cursor),
+      metadata: parse<Record<string, string> | null>(r.metadata_json, null),
+      errors: parse<BatchError[] | null>(r.errors_json, null),
+      createdAt: String(r.created_at),
+      expiresAt: String(r.expires_at),
+      inProgressAt: str(r.in_progress_at),
+      finalizingAt: str(r.finalizing_at),
+      completedAt: str(r.completed_at),
+      failedAt: str(r.failed_at),
+      expiredAt: str(r.expired_at),
+      cancellingAt: str(r.cancelling_at),
+      cancelledAt: str(r.cancelled_at),
+    };
+  }
+  async createBatchFile(f: { id: string; userId: string; purpose: BatchFilePurpose; filename: string; content: string }) {
+    this.run(
+      "INSERT INTO batch_files (id, user_id, purpose, filename, bytes, content, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      f.id, f.userId, f.purpose, f.filename, Buffer.byteLength(f.content), f.content, now(),
+    );
+  }
+  async getBatchFile(id: string): Promise<BatchFileRecord | null> {
+    const r = this.get("SELECT id, user_id, purpose, filename, bytes, created_at FROM batch_files WHERE id = ?", id);
+    return r
+      ? { id: String(r.id), userId: String(r.user_id), purpose: r.purpose as BatchFilePurpose, filename: String(r.filename), bytes: Number(r.bytes), createdAt: String(r.created_at) }
+      : null;
+  }
+  async getBatchFileContent(id: string) {
+    const r = this.get("SELECT content FROM batch_files WHERE id = ?", id);
+    return r ? String(r.content) : null;
+  }
+  async deleteBatchFile(id: string) {
+    this.run("DELETE FROM batch_files WHERE id = ?", id);
+  }
+  async createBatch(b: Parameters<Store["createBatch"]>[0]) {
+    const t = now();
+    this.run(
+      `INSERT INTO batches (id, user_id, api_key_id, input_file_id, output_file_id, error_file_id, endpoint, completion_window,
+         status, total, metadata_json, created_at, expires_at, in_progress_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'in_progress', ?, ?, ?, ?, ?)`,
+      b.id, b.userId, b.apiKeyId, b.inputFileId, b.outputFileId, b.errorFileId, b.endpoint, b.completionWindow,
+      b.total, b.metadata ? json(b.metadata) : null, t, b.expiresAt, t,
+    );
+  }
+  async getBatch(id: string) {
+    const r = this.get("SELECT * FROM batches WHERE id = ?", id);
+    return r ? this.toBatch(r) : null;
+  }
+  async listBatches(userId: string, limit: number) {
+    return this.all("SELECT * FROM batches WHERE user_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?", userId, limit).map((r) => this.toBatch(r));
+  }
+  async listActiveBatches() {
+    return this.all("SELECT * FROM batches WHERE status IN ('in_progress', 'cancelling') ORDER BY created_at, rowid").map((r) => this.toBatch(r));
+  }
+  async setBatchStatus(id: string, status: BatchStatus, extra: Parameters<Store["setBatchStatus"]>[2] = {}) {
+    const col = BATCH_STATUS_AT[status];
+    const sets = ["status = ?"];
+    const args: unknown[] = [status];
+    if (col) {
+      sets.push(`${col} = ?`);
+      args.push(now());
+    }
+    if (extra.errors !== undefined) {
+      sets.push("errors_json = ?");
+      args.push(extra.errors ? json(extra.errors) : null);
+    }
+    if (extra.outputFileId !== undefined) {
+      sets.push("output_file_id = ?");
+      args.push(extra.outputFileId);
+    }
+    if (extra.errorFileId !== undefined) {
+      sets.push("error_file_id = ?");
+      args.push(extra.errorFileId);
+    }
+    let where = "id = ?";
+    args.push(id);
+    if (extra.onlyFrom?.length) {
+      where += ` AND status IN (${extra.onlyFrom.map(() => "?").join(", ")})`;
+      args.push(...extra.onlyFrom);
+    }
+    return Number(this.run(`UPDATE batches SET ${sets.join(", ")} WHERE ${where}`, ...args).changes) > 0;
+  }
+  async recordBatchLine(id: string, r: { cursor: number; ok: boolean; line: string }) {
+    const b = this.get("SELECT output_file_id, error_file_id FROM batches WHERE id = ?", id);
+    if (!b) return;
+    const fileId = r.ok ? b.output_file_id : b.error_file_id;
+    const line = r.line + "\n";
+    this.db.exec("BEGIN");
+    try {
+      this.run(
+        `UPDATE batches SET cursor = ?, completed = completed + ?, failed = failed + ? WHERE id = ?`,
+        r.cursor, r.ok ? 1 : 0, r.ok ? 0 : 1, id,
+      );
+      this.run("UPDATE batch_files SET content = content || ?, bytes = bytes + ? WHERE id = ?", line, Buffer.byteLength(line), fileId);
+      this.db.exec("COMMIT");
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+  }
+  async purgeBatchData(beforeIso: string) {
+    const a = Number(this.run("DELETE FROM batches WHERE created_at < ? AND status NOT IN ('in_progress', 'cancelling')", beforeIso).changes);
+    const b = Number(
+      this.run(
+        "DELETE FROM batch_files WHERE created_at < ? AND id NOT IN (SELECT input_file_id FROM batches WHERE status IN ('in_progress', 'cancelling'))",
+        beforeIso,
+      ).changes,
+    );
+    return a + b;
   }
 
   async ledgerSummary(): Promise<LedgerSummaryRow[]> {

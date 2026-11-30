@@ -328,6 +328,117 @@ describe("p2pai end-to-end", () => {
     assert.ok(ledger[0].payoutMicrocents > 0, "bought credit is paid out");
   });
 
+  it("premium :trusted route: only vetted hosts, 2x price, host keeps 70%", async () => {
+    const ids = async () => ((await (await fetch(`${base}/v1/models`)).json()) as any).data.map((m: any) => m.id);
+    assert.ok(!(await ids()).includes("mock-echo:trusted"), "no vetted host yet");
+    const refused = await chat({ model: "mock-echo:trusted", messages: [{ role: "user", content: "vip" }] });
+    assert.equal(refused.status, 404);
+
+    const { nodes } = await admin("/admin/nodes");
+    const nodeC = nodes.find((n: any) => n.name === "node-c");
+    assert.equal(nodeC.trusted, false);
+    assert.deepEqual(await adminPost(`/admin/nodes/${nodeC.id}/trust`, {}), { ok: true, trusted: true });
+    const models = ((await (await fetch(`${base}/v1/models`)).json()) as any).data;
+    const normal = models.find((m: any) => m.id === "mock-echo");
+    const vip = models.find((m: any) => m.id === "mock-echo:trusted");
+    assert.ok(vip, "trusted variant is listed");
+    assert.deepEqual([vip.p2p.trusted, vip.p2p.hosts], [true, 1]);
+    assert.equal(Number(vip.pricing.completion), 2 * Number(normal.pricing.completion));
+    assert.equal(Number(normal.p2p.batch_pricing.completion), Number(normal.pricing.completion) / 2);
+
+    const body = { messages: [{ role: "user", content: "same words both times" }] };
+    const r1: any = await (await chat({ model: "mock-echo", ...body })).json();
+    const r2: any = await (await chat({ model: "mock-echo:trusted", ...body })).json();
+    assert.equal(r2.choices[0].message.content, "Echo: same words both times");
+    assert.equal(r2.model, "mock-echo:trusted");
+    const [l1] = (await admin(`/admin/requests/${r1.id}`)).ledger;
+    const [l2] = (await admin(`/admin/requests/${r2.id}`)).ledger;
+    assert.equal(l2.nodeId, nodeC.id, "served by the vetted host");
+    assert.equal(l2.costMicrocents, 2 * l1.costMicrocents);
+    assert.equal(l2.payoutMicrocents, Math.floor(l2.costMicrocents * 0.7));
+
+    await adminPost(`/admin/nodes/${nodeC.id}/untrust`, {});
+    assert.ok(!(await ids()).includes("mock-echo:trusted"));
+  });
+
+  const uploadBatch = async (lines: unknown[], key = API_KEY) => {
+    const form = new FormData();
+    form.append("purpose", "batch");
+    form.append("file", new Blob([lines.map((l) => JSON.stringify(l)).join("\n") + "\n"]), "requests.jsonl");
+    const res = await fetch(`${base}/v1/files`, { method: "POST", headers: { Authorization: `Bearer ${key}` }, body: form });
+    assert.equal(res.status, 200);
+    return (await res.json()) as any;
+  };
+  const api = (p: string, init: RequestInit = {}, key = API_KEY) =>
+    fetch(`${base}${p}`, { ...init, headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json", ...(init.headers ?? {}) } });
+  const line = (id: string, body: unknown) => ({ custom_id: id, method: "POST", url: "/v1/chat/completions", body });
+
+  it("Batch API: runs a JSONL file on idle hosts at half price, OpenAI-style", async () => {
+    const file = await uploadBatch([
+      line("a", { model: "mock-echo", messages: [{ role: "user", content: "batch one" }] }),
+      line("b", { model: "mock-echo", tools: [{ type: "function" }], messages: [{ role: "user", content: "bad" }] }),
+      line("c", { model: "mock-echo", messages: [{ role: "user", content: "same words both times" }] }),
+    ]);
+    assert.deepEqual([file.object, file.purpose, file.filename], ["file", "batch", "requests.jsonl"]);
+
+    const created: any = await (
+      await api("/v1/batches", { method: "POST", body: JSON.stringify({ input_file_id: file.id, endpoint: "/v1/chat/completions", completion_window: "24h", metadata: { run: "e2e" } }) })
+    ).json();
+    assert.equal(created.object, "batch");
+    assert.equal(created.request_counts.total, 3);
+    const done = await waitFor("batch completed", async () => {
+      const b: any = await (await api(`/v1/batches/${created.id}`)).json();
+      return b.status === "completed" && b;
+    });
+    assert.deepEqual(done.request_counts, { total: 3, completed: 2, failed: 1 });
+    assert.deepEqual(done.metadata, { run: "e2e" });
+
+    const out = (await (await api(`/v1/files/${done.output_file_id}/content`)).text()).trim().split("\n").map((l) => JSON.parse(l));
+    assert.deepEqual(out.map((r) => r.custom_id), ["a", "c"]);
+    assert.equal(out[0].response.status_code, 200);
+    assert.equal(out[0].response.body.choices[0].message.content, "Echo: batch one");
+    const errs = (await (await api(`/v1/files/${done.error_file_id}/content`)).text()).trim().split("\n").map((l) => JSON.parse(l));
+    assert.deepEqual([errs.length, errs[0].custom_id, errs[0].response.status_code], [1, "b", 400]);
+
+    // Half the price of the identical interactive request ("same words both times") in the trusted test above.
+    const [batchRow] = (await admin(`/admin/requests/${out[1].response.request_id}`)).ledger;
+    const normalRow = (await admin("/admin/requests?limit=50")).requests.find(
+      (r: any) => r.id !== out[1].response.request_id && r.model === "mock-echo" && r.promptTokens === batchRow.credited.promptTokens && r.completionTokens === batchRow.credited.completionTokens,
+    );
+    assert.ok(normalRow, "the interactive twin exists");
+    assert.equal(batchRow.costMicrocents * 2, normalRow.costMicrocents);
+
+    const list: any = await (await api("/v1/batches?limit=5")).json();
+    assert.equal(list.data[0].id, created.id);
+  });
+
+  it("Batch API: other users see nothing, bad input is refused, and a waiting batch can be cancelled", async () => {
+    const mine = await uploadBatch([line("x", { model: "mock-echo", messages: [{ role: "user", content: "hi" }] })]);
+    const dave = (await adminPost("/admin/keys", { userId: "buyer-dave", label: "dave batch" })).key;
+    assert.equal((await api(`/v1/files/${mine.id}`, {}, dave)).status, 404);
+    assert.equal((await api(`/v1/files/${mine.id}/content`, {}, dave)).status, 404);
+
+    const bad = await uploadBatch([{ custom_id: "x", method: "POST", url: "/v1/embeddings", body: {} }]);
+    const refused = await api("/v1/batches", { method: "POST", body: JSON.stringify({ input_file_id: bad.id, endpoint: "/v1/chat/completions", completion_window: "24h" }) });
+    assert.equal(refused.status, 400);
+    assert.match(((await refused.json()) as any).error.message, /line 1/);
+
+    // A model no host serves: the line waits (no request row, no charge) until the batch is cancelled.
+    const before = (await admin("/admin/requests?limit=1")).requests[0].id;
+    const waiting = await uploadBatch([line("w", { model: "not-served:1b", messages: [{ role: "user", content: "hi" }] })]);
+    const b: any = await (await api("/v1/batches", { method: "POST", body: JSON.stringify({ input_file_id: waiting.id, endpoint: "/v1/chat/completions", completion_window: "24h" }) })).json();
+    await new Promise((r) => setTimeout(r, 2500));
+    assert.equal(((await (await api(`/v1/batches/${b.id}`)).json()) as any).status, "in_progress");
+    assert.equal((await admin("/admin/requests?limit=1")).requests[0].id, before, "waiting wrote nothing");
+    assert.equal((await api(`/v1/batches/${b.id}/cancel`, { method: "POST" }, dave)).status, 404, "only the owner can cancel");
+    await api(`/v1/batches/${b.id}/cancel`, { method: "POST" });
+    const cancelled = await waitFor("batch cancelled", async () => {
+      const x: any = await (await api(`/v1/batches/${b.id}`)).json();
+      return x.status === "cancelled" && x;
+    });
+    assert.deepEqual([cancelled.output_file_id, cancelled.error_file_id, cancelled.request_counts.completed], [null, null, 0]);
+  });
+
   it("rejects enrollment with an unknown join token", async () => {
     startAgent("node-bad", [], "jt-p2p-not-a-real-token");
     await waitFor("rejection", async () => logs.get("node-bad")!.includes("rejected this agent"));

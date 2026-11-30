@@ -10,7 +10,24 @@ import {
   hashSecret,
   verifySecret,
 } from "@p2pai/shared/keys";
-import { HOST_PAYOUT_SHARE, formatUsd, payableMicrocents, priceAttempt, splitDebit, tierFor } from "@p2pai/shared";
+import {
+  BATCH_PRICE_MULTIPLIER,
+  HOST_PAYOUT_SHARE,
+  TRUSTED_HOST_SHARE,
+  TRUSTED_PRICE_MULTIPLIER,
+  formatUsd,
+  modelPrice,
+  parseModelRoute,
+  payableMicrocents,
+  perMillionUsdToMicrocents,
+  priceAttempt,
+  routePrice,
+  scalePrice,
+  splitDebit,
+  tierFor,
+  usdPerTokenString,
+} from "@p2pai/shared";
+import { parseModelPrices } from "../src/config";
 import { SqliteStore } from "../src/db/sqlite";
 import { createApiKey, createJoinToken } from "../src/api/admin";
 
@@ -59,9 +76,9 @@ describe("secret material", () => {
 
 describe("pricing", () => {
   it("bills the prompt once but pays every host for its own work", () => {
-    const tier = tierFor(2e9); // small
-    const first = priceAttempt({ tier, promptTokens: 100, completionTokens: 50, billPrompt: true });
-    const failover = priceAttempt({ tier, promptTokens: 100, completionTokens: 50, billPrompt: false });
+    const price = tierFor(2e9); // small
+    const first = priceAttempt({ price, promptTokens: 100, completionTokens: 50, billPrompt: true });
+    const failover = priceAttempt({ price, promptTokens: 100, completionTokens: 50, billPrompt: false });
     assert.equal(first.costMicrocents, 100 * 2 + 50 * 6);
     assert.equal(failover.costMicrocents, 50 * 6);
     assert.equal(failover.payoutMicrocents, Math.floor((100 * 2 + 50 * 6) * HOST_PAYOUT_SHARE));
@@ -85,6 +102,49 @@ describe("pricing", () => {
     assert.equal(payableMicrocents(400, 0), 0, "starter credit or overdraft");
     assert.equal(payableMicrocents(401, 0.5), 200, "rounds down, never overpays");
     assert.equal(payableMicrocents(400, 7), 400, "share is clamped to [0, 1]");
+  });
+  it("prices a model by override first, then by size tier", () => {
+    const overrides = { "rare/finetune": { promptMicrocentsPerToken: 50, completionMicrocentsPerToken: 150 } };
+    assert.deepEqual(modelPrice("rare/finetune", 2e9, overrides), { promptMicrocentsPerToken: 50, completionMicrocentsPerToken: 150 });
+    assert.deepEqual(modelPrice("llama3.2:3b", 2e9, overrides), { promptMicrocentsPerToken: 2, completionMicrocentsPerToken: 6 });
+    assert.deepEqual(modelPrice("toString", 2e9, overrides), { promptMicrocentsPerToken: 2, completionMicrocentsPerToken: 6 }, "no prototype keys");
+  });
+  it("trusted route: 2x price, host keeps 70%; batch route: half price; both stay integral", () => {
+    const small = modelPrice("m", 2e9);
+    const trusted = routePrice(small, { trusted: true, batch: false });
+    assert.deepEqual(trusted.price, { promptMicrocentsPerToken: 2 * TRUSTED_PRICE_MULTIPLIER, completionMicrocentsPerToken: 6 * TRUSTED_PRICE_MULTIPLIER });
+    assert.equal(trusted.hostShare, TRUSTED_HOST_SHARE);
+    const batch = routePrice(small, { trusted: false, batch: true });
+    assert.deepEqual(batch.price, { promptMicrocentsPerToken: 2 * BATCH_PRICE_MULTIPLIER, completionMicrocentsPerToken: 6 * BATCH_PRICE_MULTIPLIER });
+    assert.equal(batch.hostShare, HOST_PAYOUT_SHARE);
+    assert.deepEqual(scalePrice({ promptMicrocentsPerToken: 1, completionMicrocentsPerToken: 0 }, 0.5), { promptMicrocentsPerToken: 1, completionMicrocentsPerToken: 0 }, "never rounds to free");
+    // A trusted host earns more per token than on the normal route.
+    const normalPay = priceAttempt({ price: small, promptTokens: 0, completionTokens: 1000, billPrompt: true }).payoutMicrocents;
+    const trustedPay = priceAttempt({ price: trusted.price, hostShare: trusted.hostShare, promptTokens: 0, completionTokens: 1000, billPrompt: true }).payoutMicrocents;
+    assert.ok(trustedPay > normalPay * 1.7);
+  });
+  it("parses the :trusted route suffix", () => {
+    assert.deepEqual(parseModelRoute("llama3.2:3b:trusted"), { model: "llama3.2:3b", trusted: true });
+    assert.deepEqual(parseModelRoute("llama3.2:3b"), { model: "llama3.2:3b", trusted: false });
+    assert.deepEqual(parseModelRoute(":trusted"), { model: ":trusted", trusted: false });
+  });
+  it("converts configured USD-per-1M prices and prints OpenRouter per-token strings", () => {
+    assert.equal(perMillionUsdToMicrocents(0.06), 6);
+    assert.equal(perMillionUsdToMicrocents(1.5), 150);
+    assert.equal(perMillionUsdToMicrocents(0.015), null, "below $0.01 / 1M precision");
+    assert.equal(perMillionUsdToMicrocents(-1), null);
+    assert.equal(usdPerTokenString(6), "0.00000006");
+    assert.equal(usdPerTokenString(150), "0.0000015");
+    assert.equal(usdPerTokenString(0), "0");
+  });
+  it("parses P2P_MODEL_PRICES and rejects bad entries with the model in the message", () => {
+    assert.deepEqual(parseModelPrices(undefined), {});
+    assert.deepEqual(parseModelPrices('{"rare/ft": {"prompt": 0.5, "completion": 1.5}}'), {
+      "rare/ft": { promptMicrocentsPerToken: 50, completionMicrocentsPerToken: 150 },
+    });
+    assert.throws(() => parseModelPrices("{nope"), /not valid JSON/);
+    assert.throws(() => parseModelPrices('{"x": {"prompt": 0.001, "completion": 1}}'), /x\.prompt/);
+    assert.throws(() => parseModelPrices('{"x": {"prompt": 1}}'), /x\.completion/);
   });
   it("formats micro-cents as USD", () => {
     assert.equal(formatUsd(0), "$0.00");

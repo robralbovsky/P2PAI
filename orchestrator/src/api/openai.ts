@@ -1,7 +1,15 @@
 // OpenAI-compatible surface: GET /v1/models, POST /v1/chat/completions (stream + non-stream).
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { z } from "zod";
-import type { InferParams, WireMessage } from "@p2pai/shared";
+import {
+  type InferParams,
+  type WireMessage,
+  TRUSTED_SUFFIX,
+  modelPrice,
+  parseModelRoute,
+  routePrice,
+  usdPerTokenString,
+} from "@p2pai/shared";
 import type { Config } from "../config";
 import type { ApiKeyRecord, Store } from "../db/store";
 import type { CompletionResult, Dispatcher } from "../inference/dispatcher";
@@ -60,6 +68,30 @@ function normalizeMessages(input: ChatRequest["messages"]): WireMessage[] {
   });
 }
 
+/** Validate a chat completion body (HTTP or one Batch API line). Throws HttpError with an OpenAI-style 400. */
+export function parseChatBody(raw: unknown): { body: ChatRequest; messages: WireMessage[] } {
+  const parsed = ChatRequest.safeParse(raw);
+  if (!parsed.success) {
+    const issue = parsed.error.issues[0];
+    throw new HttpError(400, `Invalid request: ${issue ? `${issue.path.join(".") || "body"}: ${issue.message}` : "bad body"}`);
+  }
+  const body = parsed.data;
+  if ((body.n ?? 1) !== 1) throw new HttpError(400, "Only n=1 is supported", "invalid_request_error", "unsupported_feature");
+  if (body.tools?.length || body.functions?.length) {
+    throw new HttpError(400, "Tool/function calling is not supported yet", "invalid_request_error", "unsupported_feature");
+  }
+  if (body.response_format && body.response_format.type !== "text") {
+    throw new HttpError(400, `response_format '${body.response_format.type}' is not supported yet`, "invalid_request_error", "unsupported_feature");
+  }
+  return { body, messages: normalizeMessages(body.messages) };
+}
+
+/** Outcome of a non-streaming completion run for the Batch API. */
+export type BatchLineResult =
+  | { kind: "done"; statusCode: number; requestId: string; body: unknown }
+  /** Not run (no idle host, model offline, shutting down): try this line again later. Nothing was written. */
+  | { kind: "retry_later" };
+
 function toParams(b: ChatRequest): InferParams {
   const p: InferParams = {};
   if (b.temperature != null) p.temperature = b.temperature;
@@ -92,41 +124,106 @@ export class OpenAiApi {
   }
 
   models(res: ServerResponse) {
-    sendJson(res, 200, {
-      object: "list",
-      data: this.registry.listModels().map((m) => ({
-        id: m.id,
-        object: "model",
-        created: m.created,
-        owned_by: "p2pai",
-        // Extension fields (ignored by OpenAI clients): live supply for this model.
-        p2p: { hosts: m.nodes, available_hosts: m.available },
-      })),
+    const data = [];
+    for (const m of this.registry.listModels()) {
+      const base = modelPrice(m.id, m.maxSizeBytes, this.cfg.modelPrices);
+      const entry = (id: string, trusted: boolean, hosts: number, available: number) => {
+        const { price } = routePrice(base, { trusted, batch: false });
+        const batch = routePrice(base, { trusted, batch: true }).price;
+        return {
+          id,
+          object: "model",
+          created: m.created,
+          owned_by: "p2pai",
+          // Extension fields (ignored by OpenAI clients). `pricing` uses OpenRouter's format: USD per token,
+          // as strings. It is the most any host charges; a host with smaller weights may charge less.
+          pricing: { prompt: usdPerTokenString(price.promptMicrocentsPerToken), completion: usdPerTokenString(price.completionMicrocentsPerToken) },
+          p2p: {
+            hosts,
+            available_hosts: available,
+            trusted,
+            batch_pricing: { prompt: usdPerTokenString(batch.promptMicrocentsPerToken), completion: usdPerTokenString(batch.completionMicrocentsPerToken) },
+          },
+        };
+      };
+      data.push(entry(m.id, false, m.nodes, m.available));
+      if (m.trustedNodes > 0) data.push(entry(`${m.id}${TRUSTED_SUFFIX}`, true, m.trustedNodes, m.trustedAvailable));
+    }
+    sendJson(res, 200, { object: "list", data });
+  }
+
+  /**
+   * One Batch API line: the same validation, billing and ledger as POST /v1/chat/completions, at the batch
+   * price, on idle hosts only. Only returns retry_later before anything is recorded or charged.
+   */
+  async completeBatchLine(key: { id: string | null; userId: string }, raw: unknown, signal: AbortSignal): Promise<BatchLineResult> {
+    let prepared: ReturnType<typeof parseChatBody>;
+    try {
+      prepared = parseChatBody(raw);
+      if (prepared.body.stream === true) throw new HttpError(400, "stream is not supported in batch requests", "invalid_request_error", "unsupported_feature");
+    } catch (err) {
+      if (!(err instanceof HttpError)) throw err;
+      return { kind: "done", statusCode: err.status, requestId: "", body: { error: { message: err.message, type: err.type, param: null, code: err.code } } };
+    }
+    const { body, messages } = prepared;
+    const route = parseModelRoute(body.model);
+    // Checked before a request row exists, so waiting for capacity leaves no trace and costs nothing.
+    if (!this.registry.pick(route.model, new Set(), { trustedOnly: route.trusted, idleOnly: true })) return { kind: "retry_later" };
+
+    const id = `chatcmpl-${newId("x").slice(2)}`;
+    const created = Math.floor(Date.now() / 1000);
+    await this.store.createRequest({ id, apiKeyId: key.id, userId: key.userId, model: body.model, stream: false });
+    const result = await this.dispatcher.run(
+      { requestId: id, apiKeyId: key.id, userId: key.userId, model: route.model, trusted: route.trusted, batch: true, messages, params: toParams(body), stream: false },
+      { onAssigned: () => {}, onDelta: () => {} },
+      signal,
+    );
+    const usage = {
+      prompt_tokens: result.usage.promptTokens,
+      completion_tokens: result.usage.completionTokens,
+      total_tokens: result.usage.promptTokens + result.usage.completionTokens,
+    };
+    await this.store.finishRequest(id, {
+      status: result.status,
+      attempts: result.attempts,
+      usage: result.usage,
+      costMicrocents: result.costMicrocents,
+      error: result.error?.message ?? null,
     });
+    log.info("batch request finished", { requestId: id, model: body.model, status: result.status, costMicrocents: result.costMicrocents });
+    // Shutdown aborts in-flight lines; they run again after the restart instead of being reported as failed.
+    if (result.status === "client_closed") return { kind: "retry_later" };
+    // The idle host we saw was taken (or left) before dispatch: nothing ran and nothing was charged.
+    if (result.attempts === 0 && (result.error?.code === "no_capacity" || result.error?.code === "model_not_found")) return { kind: "retry_later" };
+    if (result.error) {
+      const e = result.error;
+      return { kind: "done", statusCode: e.httpStatus, requestId: id, body: { error: { message: e.message, type: e.type, param: null, code: e.code } } };
+    }
+    return {
+      kind: "done",
+      statusCode: 200,
+      requestId: id,
+      body: {
+        id,
+        object: "chat.completion",
+        created,
+        model: body.model,
+        system_fingerprint: null,
+        choices: [{ index: 0, message: { role: "assistant", content: result.text }, logprobs: null, finish_reason: result.finishReason }],
+        usage,
+      },
+    };
   }
 
   async chatCompletions(req: IncomingMessage, res: ServerResponse) {
     const key = await this.authenticate(req);
-    const parsed = ChatRequest.safeParse(await readJson(req, this.cfg.maxBodyBytes));
-    if (!parsed.success) {
-      const issue = parsed.error.issues[0];
-      throw new HttpError(400, `Invalid request: ${issue ? `${issue.path.join(".") || "body"}: ${issue.message}` : "bad body"}`);
-    }
-    const body = parsed.data;
-    if ((body.n ?? 1) !== 1) throw new HttpError(400, "Only n=1 is supported", "invalid_request_error", "unsupported_feature");
-    if (body.tools?.length || body.functions?.length) {
-      throw new HttpError(400, "Tool/function calling is not supported yet", "invalid_request_error", "unsupported_feature");
-    }
-    if (body.response_format && body.response_format.type !== "text") {
-      throw new HttpError(400, `response_format '${body.response_format.type}' is not supported yet`, "invalid_request_error", "unsupported_feature");
-    }
-
-    const messages = normalizeMessages(body.messages);
+    const { body, messages } = parseChatBody(await readJson(req, this.cfg.maxBodyBytes));
     const stream = body.stream === true;
     const includeUsage = body.stream_options?.include_usage === true;
     const id = `chatcmpl-${newId("x").slice(2)}`;
     const created = Math.floor(Date.now() / 1000);
     const model = body.model;
+    const route = parseModelRoute(model);
 
     const abort = new AbortController();
     res.on("close", () => {
@@ -150,7 +247,7 @@ export class OpenAiApi {
     let result: CompletionResult;
     try {
       result = await this.dispatcher.run(
-        { requestId: id, apiKeyId: key.id, userId: key.userId, model, messages, params: toParams(body), stream },
+        { requestId: id, apiKeyId: key.id, userId: key.userId, model: route.model, trusted: route.trusted, messages, params: toParams(body), stream },
         {
           onAssigned: () => {
             if (!stream) return;

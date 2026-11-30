@@ -26,6 +26,8 @@ export class NodeSession {
   verified = false;
   verifying = false;
   quarantined = false;
+  /** Vetted by the operator: may serve the premium `<model>:trusted` route. */
+  trusted = false;
   nextBenchAt = 0;
   benchFailures = 0;
   consecutiveFailures = 0;

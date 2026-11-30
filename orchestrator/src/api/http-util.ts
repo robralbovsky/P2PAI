@@ -7,7 +7,7 @@ export class HttpError extends Error {
 }
 
 const CORS_BASE = {
-  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+  "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
   "Access-Control-Allow-Headers": "Authorization, Content-Type, HTTP-Referer, X-Title",
   "Access-Control-Max-Age": "86400",
 };

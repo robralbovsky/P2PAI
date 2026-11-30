@@ -53,6 +53,7 @@ export class AdminApi {
             verified: s?.verified ?? n.verified,
             quarantined: s?.quarantined ?? n.quarantined,
             quarantineReason: n.quarantineReason,
+            trusted: s?.trusted ?? n.trusted,
             chip: n.hardware?.chip ?? n.hardware?.cpuModel ?? null,
             memGB: n.hardware ? Math.round(n.hardware.totalMemBytes / 1024 ** 3) : null,
             models: (s?.models ?? n.models).map((m) => m.id),
@@ -81,6 +82,12 @@ export class AdminApi {
       if (!(await this.store.getNode(id))) throw new HttpError(404, "Unknown node", "invalid_request_error", "not_found");
       await this.registry.unquarantine(id);
       sendJson(res, 200, { ok: true });
+      return true;
+    }
+    if (method === "POST" && parts[1] === "nodes" && (parts[3] === "trust" || parts[3] === "untrust") && id) {
+      if (!(await this.store.getNode(id))) throw new HttpError(404, "Unknown node", "invalid_request_error", "not_found");
+      await this.registry.setTrusted(id, parts[3] === "trust");
+      sendJson(res, 200, { ok: true, trusted: parts[3] === "trust" });
       return true;
     }
     if (method === "GET" && url.pathname === "/admin/ledger") {

@@ -4,8 +4,14 @@
 import pg from "pg";
 import { readFileSync } from "node:fs";
 import type { HardwareInfo, ModelInfo, Usage } from "@p2pai/shared";
+import { BATCH_STATUS_AT } from "./store";
 import type {
   ApiKeyRecord,
+  BatchError,
+  BatchFilePurpose,
+  BatchFileRecord,
+  BatchRecord,
+  BatchStatus,
   CreditBalance,
   BenchmarkInput,
   JoinTokenRecord,
@@ -73,6 +79,8 @@ export class PostgresStore implements Store {
       await this.db.query("select 1 from public.nodes limit 1");
       await this.db.query("select 1 from public.usage_ledger limit 1");
       await this.db.query("select promo_microcents from public.credit_balances limit 1");
+      await this.db.query("select trusted from public.nodes limit 1");
+      await this.db.query("select 1 from public.batches limit 1");
     } catch (err) {
       throw new Error(
         `Postgres schema missing or unreachable (${err instanceof Error ? err.message : String(err)}). ` +
@@ -109,6 +117,7 @@ export class PostgresStore implements Store {
       verifiedAt: iso(r.verified_at),
       quarantined: r.quarantined === true,
       quarantineReason: str(r.quarantine_reason),
+      trusted: r.trusted === true,
       tps: jsonb<Record<string, number>>(r.tps, {}),
     };
   }
@@ -147,6 +156,9 @@ export class PostgresStore implements Store {
   }
   async setNodeQuarantine(id: string, quarantined: boolean, reason: string | null) {
     await this.db.query("update public.nodes set quarantined = $2, quarantine_reason = $3 where id = $1", [id, quarantined, reason]);
+  }
+  async setNodeTrusted(id: string, trusted: boolean) {
+    await this.db.query("update public.nodes set trusted = $2 where id = $1", [id, trusted]);
   }
   async setNodeTps(id: string, model: string, tps: number) {
     // EMA computed in SQL so concurrent updates can't clobber each other's models.
@@ -311,6 +323,118 @@ export class PostgresStore implements Store {
       [userId, microcents],
     );
     return r ? { balanceMicrocents: Number(r.balance_microcents), promoMicrocents: Number(r.promo_microcents) } : null;
+  }
+
+  // ── Batch API ──
+  private toBatch(r: Record<string, unknown>): BatchRecord {
+    return {
+      id: String(r.id),
+      userId: String(r.user_id),
+      apiKeyId: str(r.api_key_id),
+      inputFileId: String(r.input_file_id),
+      outputFileId: str(r.output_file_id),
+      errorFileId: str(r.error_file_id),
+      endpoint: String(r.endpoint),
+      completionWindow: String(r.completion_window),
+      status: r.status as BatchStatus,
+      total: Number(r.total),
+      completed: Number(r.completed),
+      failed: Number(r.failed),
+      cursor: Number(r.cursor),
+      metadata: jsonb<Record<string, string> | null>(r.metadata, null),
+      errors: jsonb<BatchError[] | null>(r.errors, null),
+      createdAt: iso(r.created_at)!,
+      expiresAt: iso(r.expires_at)!,
+      inProgressAt: iso(r.in_progress_at),
+      finalizingAt: iso(r.finalizing_at),
+      completedAt: iso(r.completed_at),
+      failedAt: iso(r.failed_at),
+      expiredAt: iso(r.expired_at),
+      cancellingAt: iso(r.cancelling_at),
+      cancelledAt: iso(r.cancelled_at),
+    };
+  }
+  async createBatchFile(f: { id: string; userId: string; purpose: BatchFilePurpose; filename: string; content: string }) {
+    await this.db.query(
+      "insert into public.batch_files (id, user_id, purpose, filename, bytes, content) values ($1, $2, $3, $4, $5, $6)",
+      [f.id, f.userId, f.purpose, f.filename, Buffer.byteLength(f.content), f.content],
+    );
+  }
+  async getBatchFile(id: string): Promise<BatchFileRecord | null> {
+    const r = await this.one("select id, user_id, purpose, filename, bytes, created_at from public.batch_files where id = $1", [id]);
+    return r
+      ? { id: String(r.id), userId: String(r.user_id), purpose: r.purpose as BatchFilePurpose, filename: String(r.filename), bytes: Number(r.bytes), createdAt: iso(r.created_at)! }
+      : null;
+  }
+  async getBatchFileContent(id: string) {
+    const r = await this.one("select content from public.batch_files where id = $1", [id]);
+    return r ? String(r.content) : null;
+  }
+  async deleteBatchFile(id: string) {
+    await this.db.query("delete from public.batch_files where id = $1", [id]);
+  }
+  async createBatch(b: Parameters<Store["createBatch"]>[0]) {
+    await this.db.query(
+      `insert into public.batches (id, user_id, api_key_id, input_file_id, output_file_id, error_file_id, endpoint, completion_window,
+         status, total, metadata, expires_at, in_progress_at)
+       values ($1, $2, $3, $4, $5, $6, $7, $8, 'in_progress', $9, $10, $11, now())`,
+      [b.id, b.userId, b.apiKeyId, b.inputFileId, b.outputFileId, b.errorFileId, b.endpoint, b.completionWindow, b.total,
+        b.metadata ? JSON.stringify(b.metadata) : null, b.expiresAt],
+    );
+  }
+  async getBatch(id: string) {
+    const r = await this.one("select * from public.batches where id = $1", [id]);
+    return r ? this.toBatch(r) : null;
+  }
+  async listBatches(userId: string, limit: number) {
+    const { rows } = await this.db.query("select * from public.batches where user_id = $1 order by created_at desc, id desc limit $2", [userId, limit]);
+    return rows.map((r) => this.toBatch(r));
+  }
+  async listActiveBatches() {
+    const { rows } = await this.db.query("select * from public.batches where status in ('in_progress', 'cancelling') order by created_at, id");
+    return rows.map((r) => this.toBatch(r));
+  }
+  async setBatchStatus(id: string, status: BatchStatus, extra: Parameters<Store["setBatchStatus"]>[2] = {}) {
+    const col = BATCH_STATUS_AT[status];
+    const sets = ["status = $2"];
+    const args: unknown[] = [id, status];
+    const add = (sql: string, v: unknown) => {
+      args.push(v);
+      sets.push(`${sql} = $${args.length}`);
+    };
+    if (col) sets.push(`${col} = now()`);
+    if (extra.errors !== undefined) add("errors", extra.errors ? JSON.stringify(extra.errors) : null);
+    if (extra.outputFileId !== undefined) add("output_file_id", extra.outputFileId);
+    if (extra.errorFileId !== undefined) add("error_file_id", extra.errorFileId);
+    let where = "id = $1";
+    if (extra.onlyFrom?.length) {
+      args.push(extra.onlyFrom);
+      where += ` and status = any($${args.length}::text[])`;
+    }
+    const r = await this.db.query(`update public.batches set ${sets.join(", ")} where ${where}`, args);
+    return r.rowCount > 0;
+  }
+  async recordBatchLine(id: string, r: { cursor: number; ok: boolean; line: string }) {
+    // One statement, so the cursor and the appended line commit together (the pool has no shared transaction).
+    await this.db.query(
+      `with b as (
+         update public.batches
+            set cursor = $2, completed = completed + $3, failed = failed + $4
+          where id = $1
+         returning case when $5 then output_file_id else error_file_id end as file_id
+       )
+       update public.batch_files f set content = f.content || $6, bytes = f.bytes + octet_length($6) from b where f.id = b.file_id`,
+      [id, r.cursor, r.ok ? 1 : 0, r.ok ? 0 : 1, r.ok, r.line + "\n"],
+    );
+  }
+  async purgeBatchData(beforeIso: string) {
+    const a = await this.db.query("delete from public.batches where created_at < $1 and status not in ('in_progress', 'cancelling')", [beforeIso]);
+    const b = await this.db.query(
+      `delete from public.batch_files where created_at < $1
+         and id not in (select input_file_id from public.batches where status in ('in_progress', 'cancelling'))`,
+      [beforeIso],
+    );
+    return a.rowCount + b.rowCount;
   }
 
   async ledgerSummary(): Promise<LedgerSummaryRow[]> {

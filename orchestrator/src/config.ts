@@ -1,6 +1,8 @@
 import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
+import { z } from "zod";
+import { type ModelPriceOverrides, perMillionUsdToMicrocents } from "@p2pai/shared/pricing";
 import { parseCorsOrigins } from "./api/http-util";
 
 const rootEnv = fileURLToPath(new URL("../../.env", import.meta.url));
@@ -18,6 +20,33 @@ const bool = (k: string, d: boolean) => {
   const v = process.env[k];
   return v === undefined || v === "" ? d : /^(1|true|yes|on)$/i.test(v);
 };
+
+/**
+ * P2P_MODEL_PRICES: JSON object, model id → USD per 1M tokens, e.g.
+ * {"my-org/rare-finetune-70b": {"prompt": 0.5, "completion": 1.5}}. Prices must be multiples of $0.01 / 1M.
+ */
+const UsdPerMillion = z.number().refine((v) => perMillionUsdToMicrocents(v) !== null, "must be >= 0 and a multiple of 0.01");
+const ModelPricesJson = z.record(z.string().min(1), z.object({ prompt: UsdPerMillion, completion: UsdPerMillion }).strict());
+export function parseModelPrices(raw: string | undefined): ModelPriceOverrides {
+  if (!raw || !raw.trim()) return {};
+  let json: unknown;
+  try {
+    json = JSON.parse(raw);
+  } catch (err) {
+    throw new Error(`P2P_MODEL_PRICES is not valid JSON: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  const parsed = ModelPricesJson.safeParse(json);
+  if (!parsed.success) {
+    const i = parsed.error.issues[0];
+    throw new Error(`Invalid P2P_MODEL_PRICES at ${i?.path.join(".") || "(root)"}: ${i?.message ?? "bad value"}`);
+  }
+  return Object.fromEntries(
+    Object.entries(parsed.data).map(([model, p]) => [
+      model,
+      { promptMicrocentsPerToken: perMillionUsdToMicrocents(p.prompt)!, completionMicrocentsPerToken: perMillionUsdToMicrocents(p.completion)! },
+    ]),
+  );
+}
 
 const orchestratorDir = fileURLToPath(new URL("..", import.meta.url));
 
@@ -65,6 +94,13 @@ export const config = {
   /** Measured tok/s above ceiling * this factor => spoofed hardware claim. */
   spoofTolerance: num("P2P_SPOOF_TOLERANCE", 1.5),
   maxBodyBytes: num("P2P_MAX_BODY_BYTES", 4 * 1024 * 1024),
+  /** Per-model prices that override the size tiers (see parseModelPrices). */
+  modelPrices: parseModelPrices(env("P2P_MODEL_PRICES")),
+  /** Batch API: largest input file, how many batch requests run at once, how long files are kept. */
+  batchMaxFileBytes: num("P2P_BATCH_MAX_FILE_BYTES", 5 * 1024 * 1024),
+  batchMaxRequests: num("P2P_BATCH_MAX_REQUESTS", 10_000),
+  batchConcurrency: num("P2P_BATCH_CONCURRENCY", 2),
+  batchRetentionMs: num("P2P_BATCH_RETENTION_MS", 7 * 24 * 60 * 60 * 1000),
   logLevel: env("P2P_LOG_LEVEL", "info")!,
 };
 

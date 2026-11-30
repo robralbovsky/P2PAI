@@ -3,7 +3,7 @@
 import { after, before, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import type { PGlite } from "@electric-sql/pglite";
-import { STARTER_CREDIT_MICROCENTS as STARTER } from "@p2pai/shared/pricing";
+import { HOST_CREDIT_BONUS, HOST_PAYOUT_SHARE, STARTER_CREDIT_MICROCENTS as STARTER } from "@p2pai/shared/pricing";
 import { applyMigrations, asServiceRole, asUser, createUsers, startPglite } from "./pglite";
 
 const ALICE = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"; // host
@@ -292,5 +292,107 @@ describe("Credit spending (004_credit_spending.sql)", () => {
       await assert.rejects(q("update credit_balances set promo_microcents = 0 where user_id = $1", [BOB]), /permission denied/);
     });
     await assert.rejects(q("update credit_balances set promo_microcents = -1 where user_id = $1", [BOB]), /credit_balances_promo_nonnegative/);
+  });
+});
+
+describe("Host earnings to credit (005_host_earnings.sql)", () => {
+  let db: PGlite;
+  const q = (sql: string, params: unknown[] = []) => db.query<Record<string, unknown>>(sql, params);
+  const credit = async (user: string) => {
+    const { rows } = await q("select balance_microcents, promo_microcents from credit_balances where user_id = $1", [user]);
+    return rows.map((r) => [Number(r.balance_microcents), Number(r.promo_microcents)])[0];
+  };
+  const earnings = (user: string) =>
+    asUser(db, user, async () => {
+      const r = (await q("select * from public.host_earnings()")).rows[0]!;
+      return [Number(r.earned_microcents), Number(r.converted_microcents), Number(r.available_microcents)];
+    });
+  const convert = (user: string) =>
+    asUser(db, user, async () => {
+      const r = (await q("select * from public.convert_host_earnings()")).rows[0]!;
+      return [Number(r.earnings_microcents), Number(r.credit_microcents)];
+    });
+  const pay = (host: string, payout: number) =>
+    q(
+      `insert into usage_ledger (request_id, kind, status, model, host_user_id, prompt_tokens, completion_tokens, cost_microcents, payout_microcents, duration_ms)
+       values ('r', 'inference', 'completed', 'm', $1, 1, 1, $2, $3, 1)`,
+      [host, Math.ceil(payout / HOST_PAYOUT_SHARE), payout],
+    );
+
+  before(async () => {
+    ({ db } = await startPglite());
+    await createUsers(db, [ALICE, BOB]);
+  });
+  after(() => db.close());
+
+  it("the SQL bonus matches HOST_CREDIT_BONUS", () => {
+    assert.equal(HOST_CREDIT_BONUS, 0.25);
+  });
+
+  it("counts only what the user earned as a host", async () => {
+    await pay(ALICE, 4_000_000);
+    await pay(ALICE, 1_000_000);
+    await pay(BOB, 7);
+    assert.deepEqual(await earnings(ALICE), [5_000_000, 0, 5_000_000]);
+    assert.deepEqual(await earnings(BOB), [7, 0, 7]);
+  });
+
+  it("converts everything available: principal as bought credit, the 25% bonus as starter credit", async () => {
+    assert.deepEqual(await convert(ALICE), [5_000_000, 6_250_000]);
+    assert.deepEqual(await credit(ALICE), [STARTER + 6_250_000, STARTER + 1_250_000]);
+    assert.deepEqual(await earnings(ALICE), [5_000_000, 5_000_000, 0]);
+    assert.deepEqual(await convert(ALICE), [0, 0], "nothing left: a second click does nothing");
+    assert.deepEqual(await credit(ALICE), [STARTER + 6_250_000, STARTER + 1_250_000]);
+    await pay(ALICE, 2_000_000);
+    assert.deepEqual(await convert(ALICE), [2_000_000, 2_500_000], "new earnings convert later");
+  });
+
+  it("users see only their own conversions and cannot write them; anonymous users cannot call either function", async () => {
+    await asUser(db, BOB, async () => {
+      assert.equal((await q("select * from host_credit_conversions")).rows.length, 0);
+      await assert.rejects(
+        q("insert into host_credit_conversions (user_id, earnings_microcents, credit_microcents) values ($1, 1, 1)", [BOB]),
+        /permission denied/,
+      );
+    });
+    await db.exec("set role anon");
+    try {
+      await assert.rejects(q("select * from public.convert_host_earnings()"), /permission denied/);
+      await assert.rejects(q("select * from public.host_earnings()"), /permission denied/);
+    } finally {
+      await db.exec("reset role");
+    }
+  });
+
+  it("re-running migrations keeps conversions", async () => {
+    await applyMigrations(db);
+    assert.deepEqual(await earnings(ALICE), [7_000_000, 7_000_000, 0]);
+  });
+});
+
+describe("Trusted hosts and batches (006_trusted_hosts_and_batches.sql)", () => {
+  let db: PGlite;
+  const q = (sql: string, params: unknown[] = []) => db.query<Record<string, unknown>>(sql, params);
+  before(async () => {
+    ({ db } = await startPglite());
+    await createUsers(db, [ALICE, BOB]);
+    await q("insert into batch_files (id, user_id, purpose, filename, bytes, content) values ('file-1', $1, 'batch', 'a.jsonl', 2, '{}')", [BOB]);
+  });
+  after(() => db.close());
+
+  it("app users cannot read or write batch tables, even their own rows", async () => {
+    await asUser(db, BOB, async () => {
+      await assert.rejects(q("select * from batch_files"), /permission denied/);
+      await assert.rejects(q("select * from batches"), /permission denied/);
+      await assert.rejects(q("insert into batch_files (id, user_id, purpose, filename, bytes, content) values ('f', $1, 'batch', 'x', 1, 'x')", [BOB]), /permission denied/);
+    });
+  });
+
+  it("hosts can see whether their node is trusted but cannot set it", async () => {
+    await q("insert into nodes (id, user_id, secret_hash) values ('n1', $1, 'h')", [ALICE]);
+    await asUser(db, ALICE, async () => {
+      assert.deepEqual((await q("select id, trusted from nodes")).rows, [{ id: "n1", trusted: false }]);
+      await assert.rejects(q("update nodes set trusted = true where id = 'n1'"), /permission denied/);
+    });
   });
 });
