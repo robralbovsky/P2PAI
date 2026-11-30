@@ -33,6 +33,6 @@ export async function proxy(request: NextRequest) {
 }
 
 export const config = {
-  // The Stripe webhook has no session cookie; skip the Supabase round-trip for it.
-  matcher: ["/((?!_next/static|_next/image|favicon.ico|api/stripe/webhook|.*\\.(?:svg|png|jpg|jpeg|gif|webp)$).*)"],
+  // No session needed (and no Set-Cookie, so the CDN can cache /api/grid): skip the Supabase round-trip.
+  matcher: ["/((?!_next/static|_next/image|favicon.ico|api/stripe/webhook|api/grid|.*\\.(?:svg|png|jpg|jpeg|gif|webp)$).*)"],
 };

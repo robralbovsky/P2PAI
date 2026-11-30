@@ -8,7 +8,7 @@ import { revokeJoinToken } from "./actions";
 import { JoinTokenPanel } from "./join-token-panel";
 
 export const dynamic = "force-dynamic";
-export const metadata = { title: "Host dashboard · p2pAI" };
+export const metadata = { title: "Host dashboard · VRAMGrid" };
 
 interface NodeRow {
   id: string;

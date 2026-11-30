@@ -12,7 +12,7 @@ import { BuyCreditsPanel } from "./buy-credits-panel";
 import { CreateKeyPanel } from "./create-key-panel";
 
 export const dynamic = "force-dynamic";
-export const metadata = { title: "API dashboard · p2pAI" };
+export const metadata = { title: "API dashboard · VRAMGrid" };
 
 interface KeyRow {
   id: string;

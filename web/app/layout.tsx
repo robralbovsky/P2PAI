@@ -5,8 +5,8 @@ import { signOut } from "./auth/actions";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "p2pAI — peer-to-peer inference",
-  description: "Ultra-cheap OpenAI-compatible LLM inference served by idle Macs and PCs.",
+  title: "VRAMGrid — peer-to-peer AI inference on community GPUs",
+  description: "OpenAI-compatible LLM inference served by verified community GPUs and Apple Silicon Macs. Prepaid credits for developers, revenue share for GPU hosts.",
 };
 
 export default async function RootLayout({ children }: { children: React.ReactNode }) {
@@ -18,7 +18,7 @@ export default async function RootLayout({ children }: { children: React.ReactNo
           <div className="mx-auto flex h-14 max-w-6xl items-center gap-8 px-6">
             <Link href="/" className="flex items-center gap-2 font-semibold tracking-tight">
               <span className="inline-block h-2.5 w-2.5 rounded-full bg-emerald-400 shadow-[0_0_12px] shadow-emerald-400/60" />
-              p2pAI
+              VRAMGrid
             </Link>
             <nav className="flex gap-6 text-sm text-zinc-400">
               <Link href="/host" className="hover:text-zinc-100">

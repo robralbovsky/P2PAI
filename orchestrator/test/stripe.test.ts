@@ -63,7 +63,7 @@ describe("webhook signature (stripe SDK)", () => {
     id: "evt_test_1",
     object: "event",
     type: "checkout.session.completed",
-    data: { object: { id: "cs_test_123", object: "checkout.session", ...paid() } },
+    data: { object: { object: "checkout.session", ...paid() } },
   });
 
   it("accepts the exact raw body and yields a creditable session", () => {

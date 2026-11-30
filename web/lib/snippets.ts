@@ -58,6 +58,18 @@ for chunk in stream:
     print(chunk.choices[0].delta.content or "", end="")`;
 }
 
+export function nodeSdk(baseUrl: string, model: string): string {
+  return `import OpenAI from "openai";
+
+const client = new OpenAI({ baseURL: "${baseUrl}/v1", apiKey: process.env.P2P_API_KEY });
+const stream = await client.chat.completions.create({
+  model: "${model}",
+  messages: [{ role: "user", content: "Hello!" }],
+  stream: true,
+});
+for await (const chunk of stream) process.stdout.write(chunk.choices[0]?.delta?.content ?? "");`;
+}
+
 /** Host setup command. `wsUrl` must already be ws:// or wss:// (see toWsUrl). */
 export function hostSetup(repoUrl: string, wsUrl: string, joinToken: string): string {
   return [

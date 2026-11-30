@@ -8,7 +8,8 @@ import { HOST_WS_PATH, PROTOCOL_VERSION } from "@p2pai/shared";
 import { toHttpUrl, toWsUrl } from "@p2pai/shared/urls";
 import { corsHeaders, parseCorsOrigins, proxyInfo } from "../src/api/http-util";
 import { SqliteStore } from "../src/db/sqlite";
-import { curlUnix, curlWindowsCmd, hostSetup } from "../../web/lib/snippets";
+import { parseGridStatus } from "../../web/lib/grid";
+import { curlUnix, curlWindowsCmd, hostSetup, nodeSdk } from "../../web/lib/snippets";
 
 process.env.P2P_SKIP_DOTENV = "1";
 const { config } = await import("../src/config");
@@ -113,6 +114,31 @@ describe("dashboard snippets", () => {
     const parsed = JSON.parse(arg.replace(/\\"/g, '"'));
     assert.equal(parsed.stream, true);
     assert.equal(parsed.messages[0].role, "user");
+  });
+});
+
+describe("landing page", () => {
+  it("Node SDK snippet points baseURL at /v1 and streams", () => {
+    const s = nodeSdk("https://api.vramgrid.com", "llama3.2:3b");
+    assert.match(s, /baseURL: "https:\/\/api\.vramgrid\.com\/v1"/);
+    assert.match(s, /model: "llama3\.2:3b"/);
+    assert.match(s, /stream: true/);
+  });
+
+  it("grid status keeps only public /health fields and survives bad bodies", () => {
+    const now = new Date("2026-11-29T12:00:00Z");
+    const ok = parseGridStatus(
+      { ok: true, status: "ok", uptimeSec: 5, db: { kind: "postgres", ok: true }, nodesOnline: 3, nodesVerified: 2, models: ["b", "a", "b"] },
+      now,
+    );
+    assert.deepEqual(ok, { reachable: true, ok: true, status: "ok", nodesOnline: 3, nodesVerified: 2, models: ["a", "b"], checkedAt: now.toISOString() });
+    // 503 body while the DB is down: reachable but not ok.
+    const degraded = parseGridStatus({ ok: false, status: "db_unavailable", nodesOnline: 1, nodesVerified: 1, models: [] }, now);
+    assert.equal(degraded.reachable, true);
+    assert.equal(degraded.ok, false);
+    for (const bad of [null, "<html>", { ok: "yes" }, { ok: true, nodesOnline: -1, nodesVerified: 0, models: [] }]) {
+      assert.equal(parseGridStatus(bad, now).reachable, false);
+    }
   });
 });
 

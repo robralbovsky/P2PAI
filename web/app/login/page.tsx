@@ -3,7 +3,7 @@ import { Notice } from "@/components/ui";
 import { SUPABASE_CONFIGURED } from "@/lib/env";
 import { AuthForm } from "./auth-form";
 
-export const metadata = { title: "Sign in · p2pAI" };
+export const metadata = { title: "Sign in · VRAMGrid" };
 
 export default async function LoginPage({ searchParams }: { searchParams: Promise<{ next?: string; error?: string; mode?: string }> }) {
   const { next = "/host", error, mode } = await searchParams;
