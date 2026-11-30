@@ -36,7 +36,7 @@ Read it before changing anything; update it when a decision changes.
 | `host-agent/`   | CLI run by hosts. Detects hardware, connects **outbound** over WebSocket (no open ports, NAT-safe), reports idle status, runs inference against a local backend. |
 | `web/`          | Next.js 16 + Tailwind 4 + Supabase Auth. Landing, Host dashboard, Buyer dashboard. Reads/writes Supabase directly under RLS. The service-role key is used only by the Stripe webhook (`lib/supabase/admin.ts`). |
 | `shared/`       | Wire protocol (zod), key/token generation + hashing (`@p2pai/shared/keys`, server-only), pricing (`@p2pai/shared/pricing`). One source of truth for every workspace. |
-| `supabase/migrations/` | Postgres schema + RLS, numbered and idempotent (`001_init.sql`, `002_stripe_credits.sql`, `003_starter_credits.sql`), pasted into the Supabase SQL editor in order; the orchestrator never runs DDL. Tests apply every file. |
+| `supabase/migrations/` | Postgres schema + RLS, numbered and idempotent (`001_init.sql`, `002_stripe_credits.sql`, `003_starter_credits.sql`, `004_credit_spending.sql`), pasted into the Supabase SQL editor in order; the orchestrator never runs DDL. Tests apply every file. |
 
 ### Key decisions (and why)
 1. **TypeScript everywhere (Node ≥ 22.13).** One language, one toolchain, shared protocol types.
@@ -96,10 +96,20 @@ Read it before changing anything; update it when a decision changes.
     service role. That function is `security definer`, executable by `service_role` only, and idempotent on the
     Checkout Session id (`stripe_payments` PK), so webhook retries never double-credit. Balances are micro-cents in
     `credit_balances`. The only other credit is the one-time $1.00 starter grant (`STARTER_CREDIT_MICROCENTS`), written by
-    `handle_new_user()` (`003_starter_credits.sql`) in the same transaction as the `auth.users` insert.
+    `handle_new_user()` (`003_starter_credits.sql`, re-tagged by `004`) in the same transaction as the `auth.users` insert.
+    In SQLite dev mode the dev user is seeded with $100 of bought credit (`app.ts`); that is the only other path.
+
+15. **Credits go down per attempt, and only bought credit becomes host payouts.** The dispatcher refuses a request
+    (402 `insufficient_quota`) unless the buyer's balance is > 0, then debits each attempt's cost atomically
+    (`Store.debitCredits`, starter credit first). `credit_balances.promo_microcents` is the starter part of the balance.
+    `splitDebit` (`shared/src/pricing.ts`) says what paid for a debit (starter / bought / overdraft), and the host is paid
+    only the bought share (`payableMicrocents`). Starter credit and overdraft are never paid out, so Sybil signups can't be
+    cashed out through a host the same person owns. A buyer routed to a node they own pays 0 and the node earns 0. Overdraft is
+    bounded by what in-flight requests cost (no reservation yet): per-key rate limits / spend caps will tighten it.
 
 ### Request lifecycle
-1. Buyer sends `POST /v1/chat/completions` with `Authorization: Bearer <api key>` (stored as SHA-256).
+1. Buyer sends `POST /v1/chat/completions` with `Authorization: Bearer <api key>` (stored as SHA-256). Unknown
+   model → 404; balance ≤ 0 → 402 `insufficient_quota`.
 2. Router picks a node: online, authenticated, verified, idle, not in cooldown/quarantine, has the
    model, has a free slot → least active jobs, then highest measured tok/s. If all are busy, waits up
    to `P2P_QUEUE_TIMEOUT_MS`.
@@ -107,7 +117,8 @@ Read it before changing anything; update it when a decision changes.
 4. First-token timeout (cold model load) and inter-token stall timeout guard every attempt.
 5. On disconnect/error/stall: cancel, exclude that node, retry on another with continuation
    (max `P2P_MAX_ATTEMPTS`). Client disconnect → `cancel` to the node.
-6. `usage_ledger` row per attempt (status, credited tokens, cost, payout, buyer + host user ids), plus a
+6. Each attempt's cost is debited from the buyer (0 if the node is their own) and the host's payout is limited to the
+   bought-credit share. `usage_ledger` row per attempt (status, credited tokens, cost, payout, buyer + host user ids), plus a
    node-less row if the request never reached a node; `requests` row updated with buyer-facing totals.
 
 ### Wire protocol (`shared/src/protocol.ts`)
@@ -145,7 +156,7 @@ from `.env` are seeded as secrets of the user `local-dev`.
 - TypeScript `strict`. No `any` unless at a validated boundary. ESM only.
 - Validate **every** external input with zod: HTTP bodies, WS frames, backend responses where cheap.
 - OpenAI compatibility is a contract: response shapes, SSE framing (`data: …\n\n`, `data: [DONE]`),
-  error shape `{ error: { message, type, code } }`, status codes (400/401/404/429/503). Don't invent
+  error shape `{ error: { message, type, code } }`, status codes (400/401/402/404/429/503). Don't invent
   fields in required places; extra fields only where clients ignore them.
 - Business logic never touches SQL directly — only through `Store`.
 - No silent failures: every caught error is either handled with a reason or logged with context
@@ -218,7 +229,9 @@ balance enforcement, daily ledger roll-ups (free-tier DB size), canonical model 
   in the host setup command, Windows `cmd` curl snippet.
 - Next: actually deploy (VM + tunnel + Vercel), then the items below. Deferred Phase 2 items come first.
 - ✅ Stripe Checkout prepaid credit packs ($5 / $10): `002_stripe_credits.sql`, checkout + webhook routes, Buyer Dashboard
-  balance and Buy Credits panel. Next: the orchestrator debits `credit_balances` per request and refuses (402) at zero.
+  balance and Buy Credits panel.
+- ✅ Orchestrator spends credit: 402 at zero, per-attempt debit, starter credit and self-routed work never paid out
+  (`004_credit_spending.sql`). Next: per-key rate limits / spend caps to bound concurrent overdraft.
 - Web on Vercel Hobby. Stripe Connect Express onboarding for hosts;
   scheduled payout job from the ledger (min payout threshold, holdback for fraud window).
 - Signed agent releases (single binary, macOS launchd plist for auto-start), auto-update channel.

@@ -1,5 +1,6 @@
 // End-to-end: real orchestrator process + real host-agent processes (mock backend).
-// Covers auth, /v1/models, streaming + usage, non-stream, ledger, and mid-stream host crash failover.
+// Covers auth, /v1/models, streaming + usage, non-stream, ledger, mid-stream host crash failover, and
+// credit: 402 at zero, starter credit is never paid out, a buyer's own machine serves them for free.
 import { type ChildProcess, spawn } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { createServer } from "node:net";
@@ -8,12 +9,17 @@ import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
+import { MICROCENTS_PER_USD } from "@p2pai/shared/pricing";
+import { SqliteStore } from "../src/db/sqlite";
 
 const root = fileURLToPath(new URL("../..", import.meta.url));
 const tmp = mkdtempSync(path.join(os.tmpdir(), "p2pai-e2e-"));
 const API_KEY = "sk-test-e2e";
 const ADMIN = "admin-test-e2e";
 const JOIN = "join-test-e2e";
+const DB_PATH = path.join(tmp, "test.sqlite");
+/** Hosts are owned by their own user, so requests with the dev key are paid work, not self-service. */
+let hostJoin = "";
 const procs: ChildProcess[] = [];
 const logs = new Map<string, string>();
 let base = "";
@@ -43,7 +49,7 @@ function start(name: string, cwd: string, args: string[], env: Record<string, st
   return p;
 }
 
-function startAgent(name: string, extra: string[] = [], joinToken = JOIN) {
+function startAgent(name: string, extra: string[] = [], joinToken = hostJoin) {
   const port = new URL(base).port;
   return start(name, path.join(root, "host-agent"), [
     "src/index.ts",
@@ -90,6 +96,21 @@ async function verifiedNode(name: string) {
   });
 }
 
+/** The orchestrator's SQLite file, opened alongside it (WAL) to set and read balances. */
+async function withDb<T>(fn: (s: SqliteStore) => Promise<T>): Promise<T> {
+  const s = new SqliteStore(DB_PATH);
+  await s.init();
+  try {
+    return await fn(s);
+  } finally {
+    await s.close();
+  }
+}
+const usd = (n: number) => Math.round(n * MICROCENTS_PER_USD);
+const fund = (userId: string, balanceUsd: number, promoUsd = 0) =>
+  withDb((s) => s.setDevCredits(userId, { balanceMicrocents: usd(balanceUsd), promoMicrocents: usd(promoUsd) }));
+const creditOf = (userId: string) => withDb((s) => s.getCreditBalance(userId));
+
 function parseSse(text: string) {
   const events = text.split("\n\n").map((e) => e.trim()).filter((e) => e.startsWith("data: "));
   const done = events.at(-1) === "data: [DONE]";
@@ -105,7 +126,7 @@ describe("p2pai end-to-end", () => {
     start("orchestrator", path.join(root, "orchestrator"), ["src/index.ts"], {
       P2P_PORT: String(port),
       P2P_HOST: "127.0.0.1",
-      P2P_DB_PATH: path.join(tmp, "test.sqlite"),
+      P2P_DB_PATH: DB_PATH,
       P2P_DEV_API_KEY: API_KEY,
       P2P_ADMIN_TOKEN: ADMIN,
       P2P_DEV_JOIN_TOKEN: JOIN,
@@ -114,6 +135,7 @@ describe("p2pai end-to-end", () => {
       P2P_QUEUE_TIMEOUT_MS: "5000",
     });
     await waitFor("orchestrator /health", async () => (await fetch(`${base}/health`)).ok);
+    hostJoin = (await adminPost("/admin/join-tokens", { userId: "host-e2e", label: "e2e hosts" })).token;
     // Fast node that crashes mid-stream when it sees CRASH_ME.
     startAgent("node-a", ["--mock-tps", "200", "--mock-crash-trigger", "CRASH_ME"]);
     await verifiedNode("node-a");
@@ -244,11 +266,49 @@ describe("p2pai end-to-end", () => {
     assert.ok(ledger.totals.completionTokens > 0);
   });
 
+  it("debits the dev buyer's balance by exactly what its requests cost", async () => {
+    const { requests } = await admin("/admin/requests?limit=500");
+    const spent = requests.filter((r: any) => r.userId === "local-dev").reduce((sum: number, r: any) => sum + r.costMicrocents, 0);
+    assert.ok(spent > 0);
+    assert.deepEqual(await creditOf("local-dev"), { balanceMicrocents: usd(100) - spent, promoMicrocents: 0 }, "dev seed is $100 of bought credit");
+  });
+
+  it("refuses with 402 insufficient_quota when the balance is empty, before any host is used", async () => {
+    const key = await adminPost("/admin/keys", { userId: "buyer-broke", label: "no credit" });
+    for (const stream of [false, true]) {
+      const res = await chat({ model: "mock-echo", stream, messages: [{ role: "user", content: "hi" }] }, key.key);
+      const body: any = await res.json();
+      assert.equal(res.status, 402);
+      assert.deepEqual([body.error.type, body.error.code], ["insufficient_quota", "insufficient_quota"]);
+    }
+    await fund("buyer-broke", 0);
+    const res = await chat({ model: "mock-echo", messages: [{ role: "user", content: "hi" }] }, key.key);
+    assert.equal(res.status, 402, "a zero balance row is refused too");
+    const [last] = (await admin("/admin/requests?limit=1")).requests;
+    const { ledger } = await admin(`/admin/requests/${last.id}`);
+    assert.deepEqual([ledger.length, ledger[0].nodeId, ledger[0].costMicrocents], [1, null, 0]);
+  });
+
+  it("spends starter credit but never pays it out to the host", async () => {
+    await fund("buyer-pat", 1, 1); // a new signup's $1.00 starter credit
+    const key = await adminPost("/admin/keys", { userId: "buyer-pat", label: "pat app" });
+    const res = await chat({ model: "mock-echo", messages: [{ role: "user", content: "free lunch" }] }, key.key);
+    const body: any = await res.json();
+    assert.equal(res.status, 200);
+    const { ledger } = await admin(`/admin/requests/${body.id}`);
+    assert.equal(ledger.length, 1);
+    assert.notEqual(ledger[0].hostUserId, "buyer-pat");
+    assert.ok(ledger[0].costMicrocents > 0);
+    assert.equal(ledger[0].payoutMicrocents, 0);
+    assert.deepEqual(await creditOf("buyer-pat"), { balanceMicrocents: usd(1) - ledger[0].costMicrocents, promoMicrocents: usd(1) - ledger[0].costMicrocents });
+  });
+
   it("enrolls a node with a user-scoped join token and attributes usage to host and buyer", async () => {
     const jt = await adminPost("/admin/join-tokens", { userId: "host-carol", label: "carol mac" });
     assert.ok(jt.token.startsWith("jt-p2p-"));
     const key = await adminPost("/admin/keys", { userId: "buyer-dave", label: "dave app" });
     assert.ok(key.key.startsWith("sk-p2p-"));
+    await fund("buyer-dave", 5);
 
     startAgent("node-c", ["--mock-tps", "400"], jt.token);
     const nodeC = await verifiedNode("node-c");
@@ -265,6 +325,7 @@ describe("p2pai end-to-end", () => {
     const [reqRow] = (await admin("/admin/requests?limit=1")).requests;
     assert.equal(reqRow.userId, "buyer-dave");
     assert.equal(reqRow.costMicrocents, ledger[0].costMicrocents);
+    assert.ok(ledger[0].payoutMicrocents > 0, "bought credit is paid out");
   });
 
   it("rejects enrollment with an unknown join token", async () => {
@@ -272,5 +333,22 @@ describe("p2pai end-to-end", () => {
     await waitFor("rejection", async () => logs.get("node-bad")!.includes("rejected this agent"));
     const { nodes } = await admin("/admin/nodes");
     assert.ok(!nodes.some((n: any) => n.name === "node-bad"));
+  });
+
+  it("serves a buyer from their own machine for free, with no payout", async () => {
+    // Leave only carol's node online, then send carol's own request.
+    const nodeB = procs.find((p) => p.spawnargs.includes("node-b"))!;
+    nodeB.kill();
+    await waitFor("node-b offline", async () => !(await admin("/admin/nodes")).nodes.find((n: any) => n.name === "node-b").online);
+    await fund("host-carol", 2);
+    const key = await adminPost("/admin/keys", { userId: "host-carol", label: "carol testing her mac" });
+    const res = await chat({ model: "mock-echo", messages: [{ role: "user", content: "my own mac" }] }, key.key);
+    const body: any = await res.json();
+    assert.equal(body.choices[0].message.content, "Echo: my own mac");
+    const { ledger } = await admin(`/admin/requests/${body.id}`);
+    assert.deepEqual([ledger[0].hostUserId, ledger[0].buyerUserId], ["host-carol", "host-carol"]);
+    assert.deepEqual([ledger[0].costMicrocents, ledger[0].payoutMicrocents], [0, 0]);
+    assert.ok(ledger[0].credited.completionTokens > 0, "the work is still recorded");
+    assert.deepEqual(await creditOf("host-carol"), { balanceMicrocents: usd(2), promoMicrocents: 0 });
   });
 });

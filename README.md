@@ -10,7 +10,7 @@ orchestrator/         OpenAI API, host registry, routing, failover, verification
 host-agent/           CLI for hosts: hardware detect, idle gating, outbound WebSocket, local inference
 web/                  Next.js + Tailwind + Supabase Auth: landing, Host and Buyer dashboards
 shared/               Wire protocol, key hashing, pricing (shared by all of the above)
-supabase/migrations/  Postgres schema + Row Level Security (001_init.sql)
+supabase/migrations/  Postgres schema + Row Level Security (001_init.sql, then 002–004 in order)
 ```
 
 There are two ways to run it:
@@ -294,8 +294,22 @@ idempotent on the Checkout Session id, so Stripe's retries never double-credit.
 Local testing: put the same variables in `web/.env.local`, then forward webhooks with the free Stripe CLI:
 `stripe listen --forward-to localhost:3000/api/stripe/webhook` (it prints the `whsec_...` to use locally).
 
-Credits are tracked but **not yet deducted** by the orchestrator: usage is metered in `usage_ledger`, and
-balance enforcement is the next roadmap item.
+### How credit is spent
+
+Run [`003_starter_credits.sql`](supabase/migrations/003_starter_credits.sql) and then
+[`004_credit_spending.sql`](supabase/migrations/004_credit_spending.sql) in the SQL Editor (both safe to re-run; re-run 004
+whenever you re-run 003). The orchestrator refuses to start against a database without 004.
+
+- Every new account gets **$1.00 of starter credit**, tracked separately as `credit_balances.promo_microcents`.
+- A request needs a balance above zero to start; otherwise it gets **402** `insufficient_quota` (OpenAI error shape)
+  and no host is used. Each attempt is debited when it ends, starter credit first. A request that starts may take the
+  balance slightly below zero; the next purchase covers it.
+- Hosts are paid 80% only of work the buyer paid for with **bought** credit. Work paid for with starter credit or
+  overdraft is recorded in `usage_ledger` with `payout_microcents = 0`, so free signups can't be turned into cash.
+- A buyer whose request lands on **their own machine** pays nothing and the machine earns nothing.
+
+In SQLite mode (local dev) the dev user starts with $100 of bought credit. Users you mint with `npm run key:create`
+start at $0, so their requests get 402 until they have a balance.
 
 ---
 

@@ -23,12 +23,16 @@ const usage = (over: Partial<UsageEntryInput>): UsageEntryInput => ({
   ...over,
 });
 
-function contract(name: string, setup: () => Promise<{ store: Store; teardown: () => Promise<void> }>) {
+/** Set a balance the way each backend can in tests (SQLite: dev helper; Postgres: SQL as the owner). */
+type Fund = (userId: string, balanceMicrocents: number, promoMicrocents: number) => Promise<void>;
+
+function contract(name: string, setup: () => Promise<{ store: Store; fund: Fund; teardown: () => Promise<void> }>) {
   describe(`Store contract: ${name}`, () => {
     let store: Store;
+    let fund: Fund;
     let teardown: () => Promise<void>;
     before(async () => {
-      ({ store, teardown } = await setup());
+      ({ store, fund, teardown } = await setup());
       await store.init();
     });
     after(async () => {
@@ -143,15 +147,42 @@ function contract(name: string, setup: () => Promise<{ store: Store; teardown: (
       );
       for (const v of Object.values(a)) assert.notEqual(typeof v, "bigint");
     });
+
+    it("debits credit atomically, starter credit first, and may overdraw", async () => {
+      const U3 = "33333333-3333-4333-8333-333333333333"; // no balance row
+      assert.equal(await store.getCreditBalance(U3), null);
+      assert.equal(await store.debitCredits(U3, 10), null, "no row: nothing to debit");
+      assert.equal(await store.getCreditBalance(U3), null);
+
+      await fund(U2, 1000, 300);
+      assert.deepEqual(await store.getCreditBalance(U2), { balanceMicrocents: 1000, promoMicrocents: 300 });
+      assert.deepEqual(await store.debitCredits(U2, 200), { balanceMicrocents: 1000, promoMicrocents: 300 }, "returns the balance before");
+      assert.deepEqual(await store.getCreditBalance(U2), { balanceMicrocents: 800, promoMicrocents: 100 });
+      await store.debitCredits(U2, 500);
+      assert.deepEqual(await store.getCreditBalance(U2), { balanceMicrocents: 300, promoMicrocents: 0 });
+
+      // Concurrent debits never lose an update; the balance may end below zero.
+      await Promise.all(Array.from({ length: 8 }, () => store.debitCredits(U2, 100)));
+      const after = await store.getCreditBalance(U2);
+      assert.deepEqual(after, { balanceMicrocents: -500, promoMicrocents: 0 });
+      for (const v of Object.values(after!)) assert.equal(typeof v, "number");
+    });
   });
 }
 
-contract("SqliteStore", async () => ({ store: new SqliteStore(":memory:"), teardown: async () => {} }));
+contract("SqliteStore", async () => {
+  const store = new SqliteStore(":memory:");
+  const fund: Fund = (userId, balanceMicrocents, promoMicrocents) => store.setDevCredits(userId, { balanceMicrocents, promoMicrocents });
+  return { store, fund, teardown: async () => {} };
+});
 
-contract("PostgresStore (PGlite + 001_init.sql)", async () => {
+contract("PostgresStore (PGlite + all migrations)", async () => {
   const { db, client } = await startPglite();
   await createUsers(db, [U1, U2]);
-  return { store: new PostgresStore(client), teardown: async () => {} };
+  const fund: Fund = async (userId, balance, promo) => {
+    await client.query("update public.credit_balances set balance_microcents = $2, promo_microcents = $3 where user_id = $1", [userId, balance, promo]);
+  };
+  return { store: new PostgresStore(client), fund, teardown: async () => {} };
 });
 
 describe("PostgresStore.init", () => {

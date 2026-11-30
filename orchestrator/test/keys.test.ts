@@ -10,7 +10,7 @@ import {
   hashSecret,
   verifySecret,
 } from "@p2pai/shared/keys";
-import { HOST_PAYOUT_SHARE, formatUsd, priceAttempt, tierFor } from "@p2pai/shared";
+import { HOST_PAYOUT_SHARE, formatUsd, payableMicrocents, priceAttempt, splitDebit, tierFor } from "@p2pai/shared";
 import { SqliteStore } from "../src/db/sqlite";
 import { createApiKey, createJoinToken } from "../src/api/admin";
 
@@ -72,6 +72,19 @@ describe("pricing", () => {
     assert.equal(tierFor(1.5e10).name, "medium");
     assert.equal(tierFor(4e10).name, "large");
     assert.equal(tierFor(null).name, "medium");
+  });
+  it("spends starter credit first, then bought credit, and calls the rest overdraft", () => {
+    assert.deepEqual(splitDebit({ balanceMicrocents: 1000, promoMicrocents: 300 }, 200), { promoMicrocents: 200, paidMicrocents: 0, unfundedMicrocents: 0 });
+    assert.deepEqual(splitDebit({ balanceMicrocents: 1000, promoMicrocents: 300 }, 500), { promoMicrocents: 300, paidMicrocents: 200, unfundedMicrocents: 0 });
+    assert.deepEqual(splitDebit({ balanceMicrocents: 1000, promoMicrocents: 0 }, 1500), { promoMicrocents: 0, paidMicrocents: 1000, unfundedMicrocents: 500 });
+    assert.deepEqual(splitDebit({ balanceMicrocents: 50, promoMicrocents: 50 }, 80), { promoMicrocents: 50, paidMicrocents: 0, unfundedMicrocents: 30 });
+    assert.deepEqual(splitDebit({ balanceMicrocents: -40, promoMicrocents: 0 }, 10), { promoMicrocents: 0, paidMicrocents: 0, unfundedMicrocents: 10 });
+  });
+  it("pays hosts only the share backed by bought credit", () => {
+    assert.equal(payableMicrocents(400, 1), 400);
+    assert.equal(payableMicrocents(400, 0), 0, "starter credit or overdraft");
+    assert.equal(payableMicrocents(401, 0.5), 200, "rounds down, never overpays");
+    assert.equal(payableMicrocents(400, 7), 400, "share is clamped to [0, 1]");
   });
   it("formats micro-cents as USD", () => {
     assert.equal(formatUsd(0), "$0.00");

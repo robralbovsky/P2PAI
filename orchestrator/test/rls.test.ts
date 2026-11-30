@@ -242,3 +242,55 @@ describe("Starter credits (003_starter_credits.sql)", () => {
     assert.deepEqual(await balance(CAROL), []);
   });
 });
+
+describe("Credit spending (004_credit_spending.sql)", () => {
+  let db: PGlite;
+  const q = (sql: string, params: unknown[] = []) => db.query<Record<string, unknown>>(sql, params);
+  const credit = async (user: string) => {
+    const { rows } = await q("select balance_microcents, promo_microcents from credit_balances where user_id = $1", [user]);
+    return rows.map((r) => [Number(r.balance_microcents), Number(r.promo_microcents)]);
+  };
+  const CAROL = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+
+  before(async () => {
+    ({ db } = await startPglite());
+    await createUsers(db, [ALICE, BOB]);
+  });
+  after(() => db.close());
+
+  it("tags each new signup's $1.00 as starter credit", async () => {
+    assert.deepEqual(await credit(ALICE), [[STARTER, STARTER]]);
+  });
+
+  it("a Stripe purchase adds bought credit and leaves starter credit as it was", async () => {
+    await asServiceRole(db, () => q("select public.credit_user_from_stripe('cs_test_p1', $1, 500)", [BOB]));
+    assert.deepEqual(await credit(BOB), [[STARTER + 500 * 1_000_000, STARTER]]);
+  });
+
+  it("backfills balances from before 004: whatever Stripe did not pay for is starter credit", async () => {
+    // Rebuild the pre-004 state: no promo column, CAROL signed up before 003 (no starter) and bought $10.
+    await createUsers(db, [CAROL]);
+    await q("update credit_balances set balance_microcents = 0 where user_id = $1", [CAROL]);
+    await asServiceRole(db, () => q("select public.credit_user_from_stripe('cs_test_p2', $1, 1000)", [CAROL]));
+    await q("alter table public.credit_balances drop column promo_microcents");
+    await applyMigrations(db);
+    assert.deepEqual(await credit(ALICE), [[STARTER, STARTER]]);
+    assert.deepEqual(await credit(BOB), [[STARTER + 500 * 1_000_000, STARTER]]);
+    assert.deepEqual(await credit(CAROL), [[1000 * 1_000_000, 0]]);
+  });
+
+  it("re-running does not backfill again over spent starter credit", async () => {
+    await q("update credit_balances set promo_microcents = 0, balance_microcents = 400 where user_id = $1", [ALICE]); // spent
+    await applyMigrations(db);
+    assert.deepEqual(await credit(ALICE), [[400, 0]]);
+  });
+
+  it("buyers read their own starter credit but cannot change it", async () => {
+    await asUser(db, BOB, async () => {
+      const { rows } = await q("select user_id, promo_microcents from credit_balances");
+      assert.deepEqual(rows.map((r) => [r.user_id, Number(r.promo_microcents)]), [[BOB, STARTER]]);
+      await assert.rejects(q("update credit_balances set promo_microcents = 0 where user_id = $1", [BOB]), /permission denied/);
+    });
+    await assert.rejects(q("update credit_balances set promo_microcents = -1 where user_id = $1", [BOB]), /credit_balances_promo_nonnegative/);
+  });
+});

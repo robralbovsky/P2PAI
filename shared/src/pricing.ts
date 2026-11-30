@@ -55,6 +55,40 @@ export function priceAttempt(args: {
   };
 }
 
+/** A buyer's balance. `promoMicrocents` is the part of it that is free starter credit (never more than the balance). */
+export interface CreditBalance {
+  balanceMicrocents: number;
+  promoMicrocents: number;
+}
+
+/** What paid for one debit: starter credit first, then credit the buyer bought; the rest is overdraft. */
+export interface DebitFunding {
+  promoMicrocents: number;
+  paidMicrocents: number;
+  unfundedMicrocents: number;
+}
+
+/**
+ * Split a debit against the balance it was taken from. Starter credit is spent first so bought credit
+ * lasts longer. A balance can go negative because a request is only checked before it starts; that
+ * overdraft is unfunded, so like starter credit it never turns into a host payout.
+ */
+export function splitDebit(before: CreditBalance, amountMicrocents: number): DebitFunding {
+  const amount = Math.max(0, amountMicrocents);
+  const promo = Math.min(Math.max(0, before.promoMicrocents), amount);
+  const paidAvailable = Math.max(0, before.balanceMicrocents - Math.max(0, before.promoMicrocents));
+  const paid = Math.min(paidAvailable, amount - promo);
+  return { promoMicrocents: promo, paidMicrocents: paid, unfundedMicrocents: amount - promo - paid };
+}
+
+/**
+ * Host payout for one attempt, limited to the share the buyer paid for with real money. Free starter
+ * credit and overdraft are not paid out: otherwise one person could sign up many accounts, send each
+ * $1.00 of starter credit to a host machine they own, and withdraw 80% of it as cash.
+ */
+export const payableMicrocents = (payoutMicrocents: number, paidShare: number) =>
+  Math.floor(payoutMicrocents * Math.min(1, Math.max(0, paidShare)));
+
 export const microcentsToUsd = (m: number) => m / MICROCENTS_PER_USD;
 
 export function formatUsd(microcents: number): string {

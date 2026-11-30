@@ -6,6 +6,7 @@ import { readFileSync } from "node:fs";
 import type { HardwareInfo, ModelInfo, Usage } from "@p2pai/shared";
 import type {
   ApiKeyRecord,
+  CreditBalance,
   BenchmarkInput,
   JoinTokenRecord,
   LedgerSummaryRow,
@@ -71,10 +72,11 @@ export class PostgresStore implements Store {
     try {
       await this.db.query("select 1 from public.nodes limit 1");
       await this.db.query("select 1 from public.usage_ledger limit 1");
+      await this.db.query("select promo_microcents from public.credit_balances limit 1");
     } catch (err) {
       throw new Error(
         `Postgres schema missing or unreachable (${err instanceof Error ? err.message : String(err)}). ` +
-          "Run supabase/migrations/001_init.sql in the Supabase SQL editor and check DATABASE_URL.",
+          "Run every file in supabase/migrations/ (001_init.sql first, then the rest in order) in the Supabase SQL editor and check DATABASE_URL.",
       );
     }
   }
@@ -286,6 +288,31 @@ export class PostgresStore implements Store {
       createdAt: iso(r.created_at)!,
     }));
   }
+  // ── Credit ──
+  async getCreditBalance(userId: string): Promise<CreditBalance | null> {
+    const r = await this.one("select balance_microcents, promo_microcents from public.credit_balances where user_id = $1", [userId]);
+    return r ? { balanceMicrocents: Number(r.balance_microcents), promoMicrocents: Number(r.promo_microcents) } : null;
+  }
+  async debitCredits(userId: string, microcents: number): Promise<CreditBalance | null> {
+    // One statement, so it is atomic without a transaction (the pool may hand out any connection).
+    // `for update` makes concurrent debits of one buyer queue, and each sees the balance the previous one left.
+    const r = await this.one(
+      `with prev as (
+         select user_id, balance_microcents, promo_microcents from public.credit_balances where user_id = $1 for update
+       ), upd as (
+         update public.credit_balances b
+            set balance_microcents = b.balance_microcents - $2::bigint,
+                promo_microcents   = greatest(b.promo_microcents - $2::bigint, 0),
+                updated_at         = now()
+           from prev where b.user_id = prev.user_id
+         returning b.user_id
+       )
+       select prev.balance_microcents, prev.promo_microcents from prev join upd using (user_id)`,
+      [userId, microcents],
+    );
+    return r ? { balanceMicrocents: Number(r.balance_microcents), promoMicrocents: Number(r.promo_microcents) } : null;
+  }
+
   async ledgerSummary(): Promise<LedgerSummaryRow[]> {
     const { rows } = await this.db.query(
       `select l.node_id, n.name, n.user_id,

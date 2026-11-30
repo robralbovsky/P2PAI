@@ -2,7 +2,9 @@
 //   SqliteStore   — local dev + tests (zero deps, zero network)
 //   PostgresStore — Supabase Postgres, selected automatically when DATABASE_URL is set
 // Both must pass the same contract tests (test/store-contract.ts).
-import type { HardwareInfo, ModelInfo, Usage } from "@p2pai/shared";
+import type { CreditBalance, HardwareInfo, ModelInfo, Usage } from "@p2pai/shared";
+
+export type { CreditBalance } from "@p2pai/shared";
 
 export type NodeEventType =
   | "enrolled"
@@ -167,4 +169,15 @@ export interface Store {
   addUsageEntry(e: UsageEntryInput): Promise<void>;
   listUsageEntries(requestId: string): Promise<UsageEntry[]>;
   ledgerSummary(): Promise<LedgerSummaryRow[]>;
+
+  // Buyer credit (credit_balances). Balances only go up outside the orchestrator: Stripe webhook and
+  // the signup starter grant (Postgres), or the dev seed (SQLite).
+  /** null = the user has no balance row, which is treated as $0. */
+  getCreditBalance(userId: string): Promise<CreditBalance | null>;
+  /**
+   * Atomically subtract `microcents` (> 0), spending starter credit first. The balance may go below
+   * zero. Returns the balance as it was just before this debit (so the caller can tell what paid for
+   * it, see splitDebit), or null if the user has no balance row (nothing is debited).
+   */
+  debitCredits(userId: string, microcents: number): Promise<CreditBalance | null>;
 }

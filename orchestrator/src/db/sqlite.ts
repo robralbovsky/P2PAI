@@ -5,6 +5,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type {
   ApiKeyRecord,
+  CreditBalance,
   BenchmarkInput,
   JoinTokenRecord,
   LedgerSummaryRow,
@@ -125,6 +126,12 @@ CREATE TABLE IF NOT EXISTS usage_ledger (
   tps REAL,
   error TEXT,
   created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS credit_balances (
+  user_id TEXT PRIMARY KEY,
+  balance_microcents INTEGER NOT NULL DEFAULT 0,
+  promo_microcents INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL
 );
 `;
 
@@ -370,6 +377,33 @@ export class SqliteStore implements Store {
       createdAt: String(r.created_at),
     }));
   }
+  // ── Credit ──
+  async getCreditBalance(userId: string): Promise<CreditBalance | null> {
+    const r = this.get("SELECT balance_microcents, promo_microcents FROM credit_balances WHERE user_id = ?", userId);
+    return r ? { balanceMicrocents: Number(r.balance_microcents), promoMicrocents: Number(r.promo_microcents) } : null;
+  }
+  async debitCredits(userId: string, microcents: number): Promise<CreditBalance | null> {
+    // node:sqlite is synchronous on one connection, so this read and write cannot interleave with another debit.
+    const before = await this.getCreditBalance(userId);
+    if (!before) return null;
+    this.run(
+      "UPDATE credit_balances SET balance_microcents = balance_microcents - ?, promo_microcents = MAX(promo_microcents - ?, 0), updated_at = ? WHERE user_id = ?",
+      microcents, microcents, now(), userId,
+    );
+    return before;
+  }
+  /**
+   * Dev/test only (SQLite has no Stripe and no signup trigger): set a user's balance outright.
+   * Postgres balances only go up through credit_user_from_stripe() and the starter grant.
+   */
+  async setDevCredits(userId: string, c: CreditBalance) {
+    this.run(
+      `INSERT INTO credit_balances (user_id, balance_microcents, promo_microcents, updated_at) VALUES (?, ?, ?, ?)
+       ON CONFLICT (user_id) DO UPDATE SET balance_microcents = excluded.balance_microcents, promo_microcents = excluded.promo_microcents, updated_at = excluded.updated_at`,
+      userId, c.balanceMicrocents, Math.min(c.promoMicrocents, c.balanceMicrocents), now(),
+    );
+  }
+
   async ledgerSummary(): Promise<LedgerSummaryRow[]> {
     return this.all(
       `SELECT l.node_id, n.name, n.user_id,

@@ -1,6 +1,17 @@
 // Runs a buyer request to completion across nodes: pick → stream → on failure, exclude the node
 // and continue on another one from the already-delivered text. Writes one ledger entry per attempt.
-import { type FinishReason, type InferParams, type Usage, type WireMessage, priceAttempt, tierFor } from "@p2pai/shared";
+// Money: a request needs a positive balance to start; each attempt is debited as it ends, and a host is
+// paid only for the share of its work the buyer paid for with bought credit (see splitDebit).
+import {
+  type FinishReason,
+  type InferParams,
+  type Usage,
+  type WireMessage,
+  payableMicrocents,
+  priceAttempt,
+  splitDebit,
+  tierFor,
+} from "@p2pai/shared";
 import type { Config } from "../config";
 import type { Store } from "../db/store";
 import { log } from "../log";
@@ -112,6 +123,21 @@ export class Dispatcher {
       });
     }
 
+    // Checked once, before any work: a request that starts may overdraw the balance by its own cost.
+    const buyer = req.userId;
+    const balance = buyer ? await this.store.getCreditBalance(buyer) : null;
+    if (!buyer || !balance || balance.balanceMicrocents <= 0) {
+      return result("failed", null, {
+        httpStatus: 402,
+        type: "insufficient_quota",
+        code: "insufficient_quota",
+        message: "Your credit balance is empty. Add credits on the API dashboard to keep sending requests.",
+      });
+    }
+    // Share of host payout that is backed by bought credit. Updated by every debit; used as is for an
+    // attempt that costs the buyer nothing (a failover host re-reading the prompt).
+    let paidShare = balance.promoMicrocents > 0 ? 0 : 1;
+
     while (attempts < this.cfg.maxAttempts) {
       if (signal.aborted) return result("client_closed", null, null);
       const node = await this.registry.waitForNode(req.model, exclude, this.cfg.queueTimeoutMs, signal);
@@ -163,12 +189,27 @@ export class Dispatcher {
       promptTokens ??= credited.promptTokens;
       completionTokens += credited.completionTokens;
       const tps = measuredTps(r, credited.completionTokens);
-      const charge = priceAttempt({
-        tier: tierFor(node.model(req.model)?.sizeBytes),
-        promptTokens: credited.promptTokens,
-        completionTokens: credited.completionTokens,
-        billPrompt,
-      });
+      // A buyer's own machine serves them for free and earns nothing: no money moves, so there is
+      // nothing to farm, and a host can try its own machine through the API.
+      const selfServed = node.userId !== null && node.userId === buyer;
+      const price = selfServed
+        ? { costMicrocents: 0, payoutMicrocents: 0 }
+        : priceAttempt({
+            tier: tierFor(node.model(req.model)?.sizeBytes),
+            promptTokens: credited.promptTokens,
+            completionTokens: credited.completionTokens,
+            billPrompt,
+          });
+      if (price.costMicrocents > 0) {
+        const before = await this.store.debitCredits(buyer, price.costMicrocents);
+        if (before) {
+          paidShare = splitDebit(before, price.costMicrocents).paidMicrocents / price.costMicrocents;
+        } else {
+          paidShare = 0;
+          log.warn("buyer has no balance row at debit; host not paid for this attempt", { requestId: req.requestId, nodeId: node.id });
+        }
+      }
+      const charge = { costMicrocents: price.costMicrocents, payoutMicrocents: payableMicrocents(price.payoutMicrocents, paidShare) };
       costMicrocents += charge.costMicrocents;
 
       await this.store.addUsageEntry({

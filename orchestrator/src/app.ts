@@ -1,7 +1,9 @@
 // Composition root, separate from index.ts so tests/scripts can boot it programmatically.
 import { hashSecret } from "@p2pai/shared/keys";
+import { MICROCENTS_PER_USD } from "@p2pai/shared/pricing";
 import type { Config } from "./config";
 import { createStore } from "./db";
+import { SqliteStore } from "./db/sqlite";
 import type { Store } from "./db/store";
 import { AdminApi } from "./api/admin";
 import { OpenAiApi } from "./api/openai";
@@ -11,6 +13,9 @@ import { log } from "./log";
 import { Registry } from "./nodes/registry";
 import { Verifier } from "./nodes/verifier";
 import { newId } from "./util/ids";
+
+/** SQLite dev user's starting balance: bought credit (not starter credit), so local hosts earn payouts too. */
+const DEV_CREDIT_MICROCENTS = 100 * MICROCENTS_PER_USD;
 
 /**
  * Dev convenience: seed P2P_DEV_API_KEY / P2P_DEV_JOIN_TOKEN as secrets owned by a dev user, so the
@@ -22,6 +27,11 @@ async function seedDevSecrets(cfg: Config, store: Store) {
   if (!userId) {
     if (cfg.devApiKey || cfg.devJoinToken) log.info("Postgres mode: dev key/token not seeded (set P2P_DEV_USER_ID to a Supabase user id to enable)");
     return;
+  }
+  // SQLite has no Stripe or signup trigger; without this the dev key would get 402 on its first request.
+  if (store instanceof SqliteStore && !(await store.getCreditBalance(userId))) {
+    await store.setDevCredits(userId, { balanceMicrocents: DEV_CREDIT_MICROCENTS, promoMicrocents: 0 });
+    log.info("seeded dev credit", { userId, usd: DEV_CREDIT_MICROCENTS / MICROCENTS_PER_USD });
   }
   if (cfg.devApiKey && !(await store.apiKeyExists(hashSecret(cfg.devApiKey)))) {
     await store.createApiKey({ id: newId("key", 8), userId, hash: hashSecret(cfg.devApiKey), prefix: cfg.devApiKey.slice(0, 12), label: "dev (P2P_DEV_API_KEY)" });
