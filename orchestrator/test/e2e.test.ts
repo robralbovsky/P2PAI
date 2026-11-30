@@ -2,7 +2,7 @@
 // Covers auth, /v1/models, streaming + usage, non-stream, ledger, mid-stream host crash failover, and
 // credit: 402 at zero, starter credit is never paid out, a buyer's own machine serves them for free.
 import { type ChildProcess, spawn } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { createServer } from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -499,6 +499,29 @@ describe("p2pai end-to-end", () => {
     await waitFor("rejection", async () => logs.get("node-bad")!.includes("rejected this agent"));
     const { nodes } = await admin("/admin/nodes");
     assert.ok(!nodes.some((n: any) => n.name === "node-bad"));
+  });
+
+  it("agent doctor: passes against the real orchestrator and enrolls nothing", async () => {
+    const before = (await admin("/admin/nodes")).nodes.length;
+    const identityFile = path.join(tmp, "doctor.json");
+    const run = start("doctor-run", path.join(root, "host-agent"), [
+      "src/index.ts", "doctor", "--json",
+      "--backend", "mock",
+      "--orchestrator", `ws://127.0.0.1:${new URL(base).port}`,
+      "--join-token", hostJoin,
+      "--identity-file", identityFile,
+    ]);
+    const exit = await new Promise<number | null>((resolve) => run.on("exit", resolve));
+    const report = JSON.parse(logs.get("doctor-run")!);
+    assert.equal(exit, 0, logs.get("doctor-run"));
+    assert.equal(report.ok, true);
+    const byId = Object.fromEntries(report.checks.map((c: any) => [c.id, c]));
+    assert.equal(byId.orchestrator.status, "pass");
+    assert.equal(byId.enrollment.status, "pass");
+    assert.equal(byId.throughput.status, "pass");
+    assert.ok(byId.throughput.data.tps >= 3);
+    assert.equal((await admin("/admin/nodes")).nodes.length, before, "the doctor must not create a node");
+    assert.ok(!existsSync(identityFile), "the doctor must not write an identity");
   });
 
   it("serves a buyer from their own machine for free, with no payout", async () => {

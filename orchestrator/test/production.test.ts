@@ -92,6 +92,8 @@ describe("dashboard snippets", () => {
     const steps = hostSetupSteps("https://github.com/x/y.git", toWsUrl(base), "jt-p2p-abc");
     assert.match(steps.connect, /--orchestrator wss:\/\/api\.p2pai\.example --join-token jt-p2p-abc$/);
     assert.doesNotMatch(steps.connect, /https:\/\/api|\n/);
+    // The pre-flight check targets the same backend and orchestrator, and needs no token.
+    assert.equal(steps.doctor, "npm run --silent agent -- doctor --backend ollama --orchestrator wss://api.p2pai.example");
     for (const cmd of Object.values(steps)) {
       // No `&&` (Windows PowerShell 5.1), continuations (\ ^ `), comments (#) or redirect-like <>.
       assert.doesNotMatch(cmd, /&&|[\\^`#<>]/);

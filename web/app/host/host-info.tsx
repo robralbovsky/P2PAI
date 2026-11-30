@@ -1,6 +1,6 @@
 // /host trust content: requirements + setup, security FAQ, founding-host beta.
 // Every statement here is a claim about the code. When you change the agent or protocol, re-check:
-//   host-agent/src/{index,agent,identity,idle,hardware}.ts, host-agent/src/backends/*.ts,
+//   host-agent/src/{index,agent,identity,idle,hardware,doctor}.ts, host-agent/src/backends/*.ts,
 //   shared/src/protocol.ts, orchestrator/src/nodes/{verifier,hardware-profiles}.ts, shared/src/pricing.ts.
 import Link from "next/link";
 import type { ReactNode } from "react";
@@ -90,8 +90,8 @@ function Step({ n, title, children }: { n: number; title: string; children: Reac
 }
 
 /**
- * `tokenSlot`: signed in → the join-token generator (it renders step 3 with the real token);
- * signed out → null, and step 3 shows a placeholder plus a sign-up link.
+ * `tokenSlot`: signed in → the join-token generator (it renders step 4 with the real token);
+ * signed out → null, and step 4 shows a placeholder plus a sign-up link.
  */
 export function SetupGuide({ repoUrl, wsUrl, tokenSlot }: { repoUrl: string; wsUrl: string; tokenSlot: ReactNode | null }) {
   const steps = hostSetupSteps(repoUrl, wsUrl, "YOUR_JOIN_TOKEN");
@@ -99,7 +99,7 @@ export function SetupGuide({ repoUrl, wsUrl, tokenSlot }: { repoUrl: string; wsU
     <section id="setup" className="scroll-mt-20">
       <SectionTitle
         title="Setup in under 5 minutes"
-        subtitle="Three copy-paste steps. Every command is plain and works the same in bash, zsh, PowerShell and cmd."
+        subtitle="Four copy-paste steps. Every command is plain and works the same in bash, zsh, PowerShell and cmd."
       />
       <div className="grid gap-4 lg:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]">
         <Card className="p-5">
@@ -118,8 +118,8 @@ export function SetupGuide({ repoUrl, wsUrl, tokenSlot }: { repoUrl: string; wsU
             <Step n={1} title="Install Ollama and pull a model">
               <CodeBlock code={steps.model} />
               <p className="text-xs text-zinc-500">
-                Any chat model works. Using MLX or LM Studio instead? Start its server and use{" "}
-                <C>--backend openai-compat --backend-url http://127.0.0.1:8080</C> in step 3.
+                Any chat model works. Using vLLM, MLX or LM Studio instead? Start its server and use <C>--backend vllm</C> (port 8000) or{" "}
+                <C>--backend openai-compat --backend-url http://127.0.0.1:8080</C> in steps 3 and 4.
               </p>
             </Step>
             <Step n={2} title="Get the agent">
@@ -128,7 +128,15 @@ export function SetupGuide({ repoUrl, wsUrl, tokenSlot }: { repoUrl: string; wsU
                 Optional: <C>npm run agent -- detect</C> prints the exact hardware report the agent would send, without connecting.
               </p>
             </Step>
-            <Step n={3} title="Connect">
+            <Step n={3} title="Check your setup">
+              <CodeBlock code={steps.doctor} />
+              <p className="text-xs text-zinc-500">
+                Read-only pre-flight check: is your model server up and which models it has, can this machine reach the network over
+                WebSocket, and does your smallest model pass a few-second speed test (≥ 3 tok/s, the same bar as verification). Anything that
+                fails prints how to fix it. It enrolls nothing and needs no join token; add <C>--json</C> to share the report.
+              </p>
+            </Step>
+            <Step n={4} title="Connect">
               {tokenSlot ?? (
                 <>
                   <CodeBlock code={steps.connect} />
@@ -166,8 +174,8 @@ export function SecurityFaq({ repoUrl, wsUrl }: { repoUrl: string; wsUrl: string
             backoff if the connection drops.
           </p>
           <p>
-            Your model server stays on <C>127.0.0.1</C> (agent defaults: <C>:11434</C> for Ollama, <C>:8080</C> for OpenAI-compatible
-            servers). Keep it bound to localhost; the network never connects to it directly.
+            Your model server stays on <C>127.0.0.1</C> (agent defaults: <C>:11434</C> for Ollama, <C>:8000</C> for vLLM, <C>:8080</C>{" "}
+            for other OpenAI-compatible servers). Keep it bound to localhost; the network never connects to it directly.
           </p>
         </>
       ),
@@ -248,6 +256,25 @@ export function SecurityFaq({ repoUrl, wsUrl }: { repoUrl: string; wsUrl: string
         </p>
       ),
       src: ["host-agent/src/idle.ts", "orchestrator/src/nodes/verifier.ts"],
+    },
+    {
+      q: "Something isn't working. How do I troubleshoot?",
+      a: (
+        <>
+          <p>
+            Run <C>npm run --silent agent -- doctor</C> with the same options you connect with. It checks Node.js, your model server and
+            its models, the WebSocket connection to <C>{wsUrl}</C>, enrollment, idle/battery state, and runs one tiny request (at most 32
+            tokens) on your smallest model to measure tok/s. Every failed check prints concrete fixes; the exit code is 0 when the machine
+            is ready.
+          </p>
+          <p>
+            It is read-only. The orchestrator only sees a WebSocket handshake and a ping, then a normal close: no hello, no hardware report,
+            no enrollment. Nothing is written to disk. If your model server does not answer, it also looks for Ollama, vLLM, LM Studio or
+            mlx_lm.server on their usual ports on <C>127.0.0.1</C> and tells you which flags would use them.
+          </p>
+        </>
+      ),
+      src: ["host-agent/src/doctor.ts", "host-agent/src/index.ts"],
     },
     {
       q: "How do I stop or remove it?",

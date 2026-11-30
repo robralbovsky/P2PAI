@@ -73,6 +73,8 @@ for await (const chunk of stream) process.stdout.write(chunk.choices[0]?.delta?.
 export interface HostSetupSteps {
   model: string;
   install: string;
+  /** Read-only pre-flight check (`host-agent/src/doctor.ts`); needs no join token. */
+  doctor: string;
   connect: string;
 }
 
@@ -85,6 +87,8 @@ export function hostSetupSteps(repoUrl: string, wsUrl: string, joinToken: string
   return {
     model: "ollama pull llama3.2:3b",
     install: [`git clone ${repoUrl} p2pai`, "cd p2pai", "npm install"].join("\n"),
+    // --silent: a failed check exits 1, and without it npm appends its ELIFECYCLE error footer to the report.
+    doctor: `npm run --silent agent -- doctor --backend ollama --orchestrator ${wsUrl}`,
     connect: `npm run agent -- --backend ollama --orchestrator ${wsUrl} --join-token ${joinToken}`,
   };
 }

@@ -18,7 +18,7 @@
     "agent": "npm run start -w host-agent --",
     "web": "npm run dev -w web",
     "typecheck": "npm run typecheck -w shared -w orchestrator -w host-agent",
-    "test": "npm test -w orchestrator",
+    "test": "npm test -w orchestrator -w host-agent",
     "build": "npm run build --workspaces --if-present"
   }
 }

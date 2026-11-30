@@ -33,7 +33,7 @@ Read it before changing anything; update it when a decision changes.
 | Folder          | What it is                                                                 |
 |-----------------|----------------------------------------------------------------------------|
 | `orchestrator/` | HTTP + WebSocket server. OpenAI-compatible API, host registry, routing, failover, verification benchmarks, token ledger. |
-| `host-agent/`   | CLI run by hosts. Detects hardware, connects **outbound** over WebSocket (no open ports, NAT-safe), reports idle status, runs inference against a local backend. |
+| `host-agent/`   | CLI run by hosts. Detects hardware, connects **outbound** over WebSocket (no open ports, NAT-safe), reports idle status, runs inference against a local backend. `doctor` subcommand (`src/doctor.ts`): read-only pre-flight check with fixes per failure. |
 | `web/`          | Next.js 16 + Tailwind 4 + Supabase Auth. Landing, Host dashboard, Buyer dashboard. Reads/writes Supabase directly under RLS. The service-role key is used only by the Stripe webhook (`lib/supabase/admin.ts`). |
 | `shared/`       | Wire protocol (zod), key/token generation + hashing (`@p2pai/shared/keys`, server-only), pricing (`@p2pai/shared/pricing`). One source of truth for every workspace. |
 | `supabase/migrations/` | Postgres schema + RLS, numbered and idempotent (`001_init.sql`, `002_stripe_credits.sql`, `003_starter_credits.sql`, `004_credit_spending.sql`, `005_host_earnings.sql`, `006_trusted_hosts_and_batches.sql`, `007_key_spend_limits.sql`), pasted into the Supabase SQL editor in order; the orchestrator never runs DDL. Tests apply every file. |
@@ -49,8 +49,8 @@ Read it before changing anything; update it when a decision changes.
    pass the same contract suite (`test/store.test.ts`); the Postgres run uses PGlite (real Postgres in
    WASM) with the actual migration applied, so no Supabase or Docker is needed for tests.
 4. **Backends are plugins** (`host-agent/src/backends/*`): `ollama`, `openai-compat`
-   (mlx_lm.server, LM Studio, llama.cpp server, vLLM), `mock` (tests/CI). Adding CUDA hosts = no
-   protocol change.
+   (mlx_lm.server, LM Studio, llama.cpp server, vLLM; `--backend vllm` = openai-compat on :8000), `mock` (tests/CI).
+   Adding CUDA hosts = no protocol change.
 5. **Benchmarks look like normal jobs.** The agent cannot tell a verification probe from paid traffic,
    so it cannot special-case it.
 6. **Physics-based anti-spoofing.** Decode speed is bounded by memory bandwidth:
@@ -188,8 +188,10 @@ from `.env` are seeded as secrets of the user `local-dev`.
   resolve exactly once.
 - Small modules, named exports, no classes where a function will do (sessions/stores are fine as
   classes). Comments explain *why*, not *what*.
-- Tests: `node:test` via `tsx --test`. The e2e test (`orchestrator/test/e2e.test.ts`) spins up a real
-  orchestrator and mock agents and must keep passing (streaming, usage, ledger, failover, auth).
+- Tests: `node:test` via `tsx --test` (`orchestrator/test`, `host-agent/test`). The e2e test (`orchestrator/test/e2e.test.ts`) spins up a real
+  orchestrator and mock agents and must keep passing (streaming, usage, ledger, failover, auth, `doctor` enrolls nothing).
+- `doctor` must stay read-only: no `hello` frame, no identity writes, only `127.0.0.1` port probes. Its output is ASCII with
+  each command on its own line (pastes into bash, zsh, PowerShell 5.1, cmd); keep `/host` step 3 and its FAQ entry in sync.
 - Run `npm run typecheck && npm test` before considering a change done.
 - TypeScript is pinned to 5.9.x: TS 7 (native) is out, but Next.js still needs the TS 5 JS API.
 
@@ -287,7 +289,8 @@ balance enforcement~~ (both done in Phase 3), daily ledger roll-ups (free-tier D
 npm install          # all workspaces
 npm run setup        # writes .env with random secrets (idempotent)
 npm run orchestrator # http://localhost:8787
-npm run agent -- --backend ollama   # or mlx (openai-compat), or mock
+npm run agent -- --backend ollama   # or mlx / vllm (openai-compat), or mock
+npm run agent -- doctor --orchestrator wss://<host> [--json]   # read-only pre-flight check, exit 1 on failure
 npm run web          # http://localhost:3000
 npm run typecheck && npm test
 npm run build        # all workspaces

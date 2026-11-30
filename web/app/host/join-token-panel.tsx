@@ -6,7 +6,7 @@ import { hostSetupSteps } from "@/lib/snippets";
 import { type JoinTokenState, generateJoinToken } from "./actions";
 
 /**
- * Step 3 of the setup guide for a signed-in host: mint a join token, show the connect command with it.
+ * Step 4 of the setup guide for a signed-in host: mint a join token, show the connect command with it.
  * `orchestratorWsUrl` is the ws:// / wss:// form: agents dial the WebSocket directly.
  */
 export function JoinTokenPanel({ orchestratorWsUrl, repoUrl }: { orchestratorWsUrl: string; repoUrl: string }) {

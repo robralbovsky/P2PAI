@@ -20,6 +20,11 @@ function readAll(file: string): Record<string, Identity> {
   }
 }
 
+/** Orchestrator URLs this machine holds an identity for (used by `doctor` to explain URL mismatches). */
+export function identityUrls(file: string): string[] {
+  return Object.keys(readAll(file));
+}
+
 export function loadIdentity(file: string, orchestratorUrl: string): Identity | null {
   return readAll(file)[orchestratorUrl] ?? null;
 }
