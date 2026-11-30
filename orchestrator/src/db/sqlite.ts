@@ -179,7 +179,14 @@ CREATE TABLE IF NOT EXISTS credit_balances (
 /** Columns added in Phase 2 — applied to dev databases created by Phase 1. */
 const PHASE2_COLUMNS: Record<string, Record<string, string>> = {
   nodes: { user_id: "TEXT", trusted: "INTEGER NOT NULL DEFAULT 0" },
-  api_keys: { user_id: "TEXT", key_prefix: "TEXT", revoked_at: "TEXT", last_used_at: "TEXT" },
+  api_keys: {
+    user_id: "TEXT",
+    key_prefix: "TEXT",
+    revoked_at: "TEXT",
+    last_used_at: "TEXT",
+    spend_limit_microcents: "INTEGER",
+    spent_microcents: "INTEGER NOT NULL DEFAULT 0",
+  },
   requests: { user_id: "TEXT", cost_microcents: "INTEGER NOT NULL DEFAULT 0" },
 };
 
@@ -348,9 +355,23 @@ export class SqliteStore implements Store {
     this.run("INSERT INTO api_keys (id, user_id, key_hash, key_prefix, label, created_at) VALUES (?, ?, ?, ?, ?, ?)", k.id, k.userId, k.hash, k.prefix, k.label, now());
   }
   async findApiKeyByHash(hash: string): Promise<ApiKeyRecord | null> {
-    const r = this.get("SELECT * FROM api_keys WHERE key_hash = ?", hash);
+    return this.toApiKey(this.get("SELECT * FROM api_keys WHERE key_hash = ?", hash));
+  }
+  async getApiKey(id: string): Promise<ApiKeyRecord | null> {
+    return this.toApiKey(this.get("SELECT * FROM api_keys WHERE id = ?", id));
+  }
+  private toApiKey(r: Row | undefined): ApiKeyRecord | null {
     if (!r || r.user_id == null) return null; // Phase 1 keys without an owner are not usable
-    return { id: String(r.id), userId: String(r.user_id), label: String(r.label), prefix: String(r.key_prefix ?? ""), createdAt: String(r.created_at), revoked: r.revoked_at != null };
+    return {
+      id: String(r.id),
+      userId: String(r.user_id),
+      label: String(r.label),
+      prefix: String(r.key_prefix ?? ""),
+      createdAt: String(r.created_at),
+      revoked: r.revoked_at != null,
+      spendLimitMicrocents: r.spend_limit_microcents == null ? null : Number(r.spend_limit_microcents),
+      spentMicrocents: Number(r.spent_microcents ?? 0),
+    };
   }
   async touchApiKey(id: string) {
     this.run("UPDATE api_keys SET last_used_at = ? WHERE id = ?", now(), id);
@@ -429,15 +450,26 @@ export class SqliteStore implements Store {
     const r = this.get("SELECT balance_microcents, promo_microcents FROM credit_balances WHERE user_id = ?", userId);
     return r ? { balanceMicrocents: Number(r.balance_microcents), promoMicrocents: Number(r.promo_microcents) } : null;
   }
-  async debitCredits(userId: string, microcents: number): Promise<CreditBalance | null> {
+  async debitCredits(userId: string, microcents: number, apiKeyId?: string | null): Promise<CreditBalance | null> {
     // node:sqlite is synchronous on one connection, so this read and write cannot interleave with another debit.
     const before = await this.getCreditBalance(userId);
     if (!before) return null;
-    this.run(
-      "UPDATE credit_balances SET balance_microcents = balance_microcents - ?, promo_microcents = MAX(promo_microcents - ?, 0), updated_at = ? WHERE user_id = ?",
-      microcents, microcents, now(), userId,
-    );
+    this.db.exec("BEGIN");
+    try {
+      this.run(
+        "UPDATE credit_balances SET balance_microcents = balance_microcents - ?, promo_microcents = MAX(promo_microcents - ?, 0), updated_at = ? WHERE user_id = ?",
+        microcents, microcents, now(), userId,
+      );
+      if (apiKeyId) this.run("UPDATE api_keys SET spent_microcents = spent_microcents + ? WHERE id = ?", microcents, apiKeyId);
+      this.db.exec("COMMIT");
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
     return before;
+  }
+  async setApiKeySpendLimit(id: string, limitMicrocents: number | null) {
+    this.run("UPDATE api_keys SET spend_limit_microcents = ? WHERE id = ?", limitMicrocents, id);
   }
   /**
    * Dev/test only (SQLite has no Stripe and no signup trigger): set a user's balance outright.

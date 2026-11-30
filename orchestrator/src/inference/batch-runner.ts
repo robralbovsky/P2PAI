@@ -89,11 +89,23 @@ export class BatchRunner {
       if (!balance || balance.balanceMicrocents <= 0) {
         return this.finish(b, "failed", [{ code: "insufficient_quota", message: "Credit balance is empty; add credits and submit the remaining requests again.", line: b.cursor + 1 }]);
       }
+      // Checked per line, so revoking a leaked key or hitting its limit stops its batches too.
+      const key = b.apiKeyId ? await this.store.getApiKey(b.apiKeyId) : null;
+      if (!key || key.revoked) {
+        return this.finish(b, "failed", [{ code: "invalid_api_key", message: "The API key that created this batch was revoked or deleted.", line: b.cursor + 1 }]);
+      }
+      if (key.spendLimitMicrocents !== null && key.spentMicrocents >= key.spendLimitMicrocents) {
+        return this.finish(b, "failed", [{ code: "key_spend_limit_reached", message: "The API key reached its spend limit; raise it and submit the remaining requests again.", line: b.cursor + 1 }]);
+      }
       const lines = await this.input(b);
       const line = lines?.[b.cursor];
       if (!line) return this.finish(b, "failed", [{ code: "invalid_input", message: "The input file is missing or changed.", line: b.cursor + 1 }]);
 
-      const r = await this.openai.completeBatchLine({ id: b.apiKeyId, userId: b.userId }, line.body, this.abort.signal);
+      const r = await this.openai.completeBatchLine(
+        { id: key.id, userId: b.userId, spendLimitMicrocents: key.spendLimitMicrocents, spentMicrocents: key.spentMicrocents },
+        line.body,
+        this.abort.signal,
+      );
       if (r.kind === "retry_later") return; // no idle host for this model right now; a later tick resumes
       const result = {
         id: `batch_req_${newId("x").slice(2)}`,

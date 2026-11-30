@@ -16,6 +16,7 @@ import type { CompletionResult, Dispatcher } from "../inference/dispatcher";
 import { log } from "../log";
 import type { Registry } from "../nodes/registry";
 import { hashSecret } from "@p2pai/shared/keys";
+import { RateLimiter } from "../inference/spend-guard";
 import { newId } from "../util/ids";
 import { HttpError, bearer, readJson, sendError, sendJson } from "./http-util";
 
@@ -105,13 +106,21 @@ function toParams(b: ChatRequest): InferParams {
   return p;
 }
 
+/** The key's own limit in the shape the dispatcher takes (null = no limit set). */
+const spendLimitOf = (key: Pick<ApiKeyRecord, "spendLimitMicrocents" | "spentMicrocents">) =>
+  key.spendLimitMicrocents === null ? null : { limitMicrocents: key.spendLimitMicrocents, spentMicrocents: key.spentMicrocents };
+
 export class OpenAiApi {
+  private readonly limiter: RateLimiter;
+
   constructor(
     private readonly store: Store,
     private readonly registry: Registry,
     private readonly dispatcher: Dispatcher,
     private readonly cfg: Config,
-  ) {}
+  ) {
+    this.limiter = new RateLimiter(cfg.rateLimitRpm);
+  }
 
   async authenticate(req: IncomingMessage): Promise<ApiKeyRecord> {
     const token = bearer(req);
@@ -156,7 +165,11 @@ export class OpenAiApi {
    * One Batch API line: the same validation, billing and ledger as POST /v1/chat/completions, at the batch
    * price, on idle hosts only. Only returns retry_later before anything is recorded or charged.
    */
-  async completeBatchLine(key: { id: string | null; userId: string }, raw: unknown, signal: AbortSignal): Promise<BatchLineResult> {
+  async completeBatchLine(
+    key: { id: string | null; userId: string; spendLimitMicrocents: number | null; spentMicrocents: number },
+    raw: unknown,
+    signal: AbortSignal,
+  ): Promise<BatchLineResult> {
     let prepared: ReturnType<typeof parseChatBody>;
     try {
       prepared = parseChatBody(raw);
@@ -174,7 +187,18 @@ export class OpenAiApi {
     const created = Math.floor(Date.now() / 1000);
     await this.store.createRequest({ id, apiKeyId: key.id, userId: key.userId, model: body.model, stream: false });
     const result = await this.dispatcher.run(
-      { requestId: id, apiKeyId: key.id, userId: key.userId, model: route.model, trusted: route.trusted, batch: true, messages, params: toParams(body), stream: false },
+      {
+        requestId: id,
+        apiKeyId: key.id,
+        userId: key.userId,
+        model: route.model,
+        trusted: route.trusted,
+        batch: true,
+        spendLimit: spendLimitOf(key),
+        messages,
+        params: toParams(body),
+        stream: false,
+      },
       { onAssigned: () => {}, onDelta: () => {} },
       signal,
     );
@@ -217,6 +241,11 @@ export class OpenAiApi {
 
   async chatCompletions(req: IncomingMessage, res: ServerResponse) {
     const key = await this.authenticate(req);
+    const waitMs = this.limiter.take(key.id);
+    if (waitMs > 0) {
+      res.setHeader("Retry-After", String(Math.ceil(waitMs / 1000)));
+      throw new HttpError(429, `Rate limit reached for this API key (${this.cfg.rateLimitRpm} requests per minute). Retry after ${Math.ceil(waitMs / 1000)} s.`, "requests", "rate_limit_exceeded");
+    }
     const { body, messages } = parseChatBody(await readJson(req, this.cfg.maxBodyBytes));
     const stream = body.stream === true;
     const includeUsage = body.stream_options?.include_usage === true;
@@ -247,7 +276,17 @@ export class OpenAiApi {
     let result: CompletionResult;
     try {
       result = await this.dispatcher.run(
-        { requestId: id, apiKeyId: key.id, userId: key.userId, model: route.model, trusted: route.trusted, messages, params: toParams(body), stream },
+        {
+          requestId: id,
+          apiKeyId: key.id,
+          userId: key.userId,
+          model: route.model,
+          trusted: route.trusted,
+          spendLimit: spendLimitOf(key),
+          messages,
+          params: toParams(body),
+          stream,
+        },
         {
           onAssigned: () => {
             if (!stream) return;

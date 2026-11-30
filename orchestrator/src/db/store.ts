@@ -50,6 +50,10 @@ export interface ApiKeyRecord {
   prefix: string;
   createdAt: string;
   revoked: boolean;
+  /** Set by the buyer on the dashboard; null = only the account balance limits this key. */
+  spendLimitMicrocents: number | null;
+  /** Lifetime spend through this key (added by debitCredits). */
+  spentMicrocents: number;
 }
 
 export interface JoinTokenRecord {
@@ -223,6 +227,7 @@ export interface Store {
   // Buyer API keys (user-scoped; created from the Buyer Dashboard)
   createApiKey(k: { id: string; userId: string; hash: string; prefix: string; label: string }): Promise<void>;
   findApiKeyByHash(hash: string): Promise<ApiKeyRecord | null>;
+  getApiKey(id: string): Promise<ApiKeyRecord | null>;
   touchApiKey(id: string): Promise<void>;
   apiKeyExists(hash: string): Promise<boolean>;
 
@@ -240,11 +245,14 @@ export interface Store {
   /** null = the user has no balance row, which is treated as $0. */
   getCreditBalance(userId: string): Promise<CreditBalance | null>;
   /**
-   * Atomically subtract `microcents` (> 0), spending starter credit first. The balance may go below
-   * zero. Returns the balance as it was just before this debit (so the caller can tell what paid for
-   * it, see splitDebit), or null if the user has no balance row (nothing is debited).
+   * Atomically subtract `microcents` (> 0), spending starter credit first, and add it to the API key's
+   * `spentMicrocents` when `apiKeyId` is given. The balance may go below zero. Returns the balance as it
+   * was just before this debit (so the caller can tell what paid for it, see splitDebit), or null if the
+   * user has no balance row (nothing is debited).
    */
-  debitCredits(userId: string, microcents: number): Promise<CreditBalance | null>;
+  debitCredits(userId: string, microcents: number, apiKeyId?: string | null): Promise<CreditBalance | null>;
+  /** Test/admin helper: set or clear a key's spend limit (the web app does this under RLS). */
+  setApiKeySpendLimit(id: string, limitMicrocents: number | null): Promise<void>;
 
   // Batch API. Files hold JSONL text (capped by P2P_BATCH_MAX_FILE_BYTES) and are purged after
   // P2P_BATCH_RETENTION_MS to stay inside the free-tier database size.

@@ -94,6 +94,15 @@ export const config = {
   /** Measured tok/s above ceiling * this factor => spoofed hardware claim. */
   spoofTolerance: num("P2P_SPOOF_TOLERANCE", 1.5),
   maxBodyBytes: num("P2P_MAX_BODY_BYTES", 4 * 1024 * 1024),
+  /** Requests per minute per API key (token bucket; 0 = unlimited). 429 + Retry-After above it. */
+  rateLimitRpm: num("P2P_RATE_LIMIT_RPM", 120),
+  /** Interactive requests one account may have running at once (0 = unlimited). Batch work is paced separately. */
+  maxConcurrentPerUser: num("P2P_MAX_CONCURRENT_PER_USER", 8),
+  /**
+   * Completion tokens a request without max_tokens is assumed to use when reserving its cost. When the balance
+   * can't cover even that, max_tokens is lowered to what the balance can pay for.
+   */
+  reserveCompletionTokens: num("P2P_RESERVE_COMPLETION_TOKENS", 4096),
   /** Per-model prices that override the size tiers (see parseModelPrices). */
   modelPrices: parseModelPrices(env("P2P_MODEL_PRICES")),
   /** Batch API: largest input file, how many batch requests run at once, how long files are kept. */

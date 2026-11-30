@@ -36,7 +36,7 @@ Read it before changing anything; update it when a decision changes.
 | `host-agent/`   | CLI run by hosts. Detects hardware, connects **outbound** over WebSocket (no open ports, NAT-safe), reports idle status, runs inference against a local backend. |
 | `web/`          | Next.js 16 + Tailwind 4 + Supabase Auth. Landing, Host dashboard, Buyer dashboard. Reads/writes Supabase directly under RLS. The service-role key is used only by the Stripe webhook (`lib/supabase/admin.ts`). |
 | `shared/`       | Wire protocol (zod), key/token generation + hashing (`@p2pai/shared/keys`, server-only), pricing (`@p2pai/shared/pricing`). One source of truth for every workspace. |
-| `supabase/migrations/` | Postgres schema + RLS, numbered and idempotent (`001_init.sql`, `002_stripe_credits.sql`, `003_starter_credits.sql`, `004_credit_spending.sql`, `005_host_earnings.sql`, `006_trusted_hosts_and_batches.sql`), pasted into the Supabase SQL editor in order; the orchestrator never runs DDL. Tests apply every file. |
+| `supabase/migrations/` | Postgres schema + RLS, numbered and idempotent (`001_init.sql`, `002_stripe_credits.sql`, `003_starter_credits.sql`, `004_credit_spending.sql`, `005_host_earnings.sql`, `006_trusted_hosts_and_batches.sql`, `007_key_spend_limits.sql`), pasted into the Supabase SQL editor in order; the orchestrator never runs DDL. Tests apply every file. |
 
 ### Key decisions (and why)
 1. **TypeScript everywhere (Node ≥ 22.13).** One language, one toolchain, shared protocol types.
@@ -104,8 +104,14 @@ Read it before changing anything; update it when a decision changes.
     (`Store.debitCredits`, starter credit first). `credit_balances.promo_microcents` is the starter part of the balance.
     `splitDebit` (`shared/src/pricing.ts`) says what paid for a debit (starter / bought / overdraft), and the host is paid
     only the bought share (`payableMicrocents`). Starter credit and overdraft are never paid out, so Sybil signups can't be
-    cashed out through a host the same person owns. A buyer routed to a node they own pays 0 and the node earns 0. Overdraft is
-    bounded by what in-flight requests cost (no reservation yet): per-key rate limits / spend caps will tighten it.
+    cashed out through a host the same person owns. A buyer routed to a node they own pays 0 and the node earns 0.
+    `Dispatcher.admit()` closes the concurrent-overdraft gap: each request reserves its worst-case cost in `SpendGuard`
+    (dearest host for the model and route, prompt bounded by bytes, `max_tokens` or `P2P_RESERVE_COMPLETION_TOKENS`) until it
+    ends; `available = balance − reserved` (and the key's limit − spent − reserved). If `available` can't pay for the default
+    reserve, `max_tokens` is lowered to what it can (finish_reason "length"); below one token → 402. Also 429 above
+    `P2P_MAX_CONCURRENT_PER_USER` running requests (batch exempt) and above `P2P_RATE_LIMIT_RPM` per key (token bucket,
+    `Retry-After`). Buyers can cap each key (`api_keys.spend_limit_microcents`, `007`); `debitCredits` adds to
+    `spent_microcents` in the same statement. Reservations are in memory (one orchestrator process).
 
 16. **Revenue levers live in `shared/src/pricing.ts`, priced in one place (`modelPrice` → `routePrice` → `priceAttempt`).**
     - Per-model prices: `P2P_MODEL_PRICES` (USD per 1M, parsed in `config.ts`) overrides the size tier for that model id.
@@ -212,6 +218,9 @@ from `.env` are seeded as secrets of the user `local-dev`.
 | `NEXT_PUBLIC_ORCHESTRATOR_URL` | `http://localhost:8787` | `web/.env.local`; shown in curl and host setup commands |
 | `STRIPE_SECRET_KEY` / `STRIPE_WEBHOOK_SECRET` | — | Web (server-only): create Checkout Sessions / verify webhook signatures |
 | `STRIPE_PRICE_5` / `_10` / `_25` / `_50` / `_100` | — | Web (server-only): Stripe Price ids for the one-time credit packs; unset = pack not offered |
+| `P2P_RATE_LIMIT_RPM` | `120` | Requests per minute per API key (0 = off); 429 with `Retry-After` |
+| `P2P_MAX_CONCURRENT_PER_USER` | `8` | Interactive requests one account may run at once (0 = off); batch work is exempt |
+| `P2P_RESERVE_COMPLETION_TOKENS` | `4096` | Completion tokens reserved for a request without `max_tokens` |
 | `P2P_MODEL_PRICES` | — | JSON, model id → `{"prompt": usd, "completion": usd}` per 1M tokens (multiples of $0.01); overrides size tiers |
 | `P2P_BATCH_MAX_FILE_BYTES` / `P2P_BATCH_MAX_REQUESTS` | `5242880` / `10000` | Batch API input limits |
 | `P2P_BATCH_CONCURRENCY` | `2` | Batches worked on at once (one line at a time each) |
@@ -236,8 +245,8 @@ from `.env` are seeded as secrets of the user `local-dev`.
   Buyer dashboard (keys create/revoke, network models, recent requests + spend, curl/SDK playground).
 - Tests: store contract on SQLite + Postgres (PGlite), RLS policies, key hashing, pricing.
 
-Deferred from Phase 2 (pick up first in Phase 3): per-key rate limits & spend caps, prepaid credit
-balance enforcement, daily ledger roll-ups (free-tier DB size), canonical model catalog + aliasing
+Deferred from Phase 2 (pick up first in Phase 3): ~~per-key rate limits & spend caps~~, ~~prepaid credit
+balance enforcement~~ (both done in Phase 3), daily ledger roll-ups (free-tier DB size), canonical model catalog + aliasing
 (`llama3.2:3b` ≙ `mlx-community/Llama-3.2-3B-Instruct-4bit`), node rename/remove from the dashboard.
 
 ### Phase 3 — Production deploy & automated Stripe payouts
@@ -249,7 +258,9 @@ balance enforcement, daily ledger roll-ups (free-tier DB size), canonical model 
 - ✅ Stripe Checkout prepaid credit packs ($5 / $10): `002_stripe_credits.sql`, checkout + webhook routes, Buyer Dashboard
   balance and Buy Credits panel.
 - ✅ Orchestrator spends credit: 402 at zero, per-attempt debit, starter credit and self-routed work never paid out
-  (`004_credit_spending.sql`). Next: per-key rate limits / spend caps to bound concurrent overdraft.
+  (`004_credit_spending.sql`).
+- ✅ Limits: worst-case cost reservations (no concurrent overdraft), `max_tokens` lowered to the balance, per-account
+  concurrency and per-key RPM limits (429), per-key spend limits set on the API dashboard (`007_key_spend_limits.sql`).
 - ✅ Revenue: $25/$50/$100 packs ($25 featured), host earnings → credit with 25% bonus (`005`), per-model price overrides
   and OpenRouter-style pricing in `/v1/models`, `:trusted` premium route, half-price Batch API (`006`).
   Next: auto top-up (saved card, off-session charge), host vetting flow behind `trust`, batch progress on the dashboard.

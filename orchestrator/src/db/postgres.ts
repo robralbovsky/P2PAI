@@ -80,6 +80,7 @@ export class PostgresStore implements Store {
       await this.db.query("select 1 from public.usage_ledger limit 1");
       await this.db.query("select promo_microcents from public.credit_balances limit 1");
       await this.db.query("select trusted from public.nodes limit 1");
+      await this.db.query("select spent_microcents from public.api_keys limit 1");
       await this.db.query("select 1 from public.batches limit 1");
     } catch (err) {
       throw new Error(
@@ -217,10 +218,27 @@ export class PostgresStore implements Store {
     await this.db.query("insert into public.api_keys (id, user_id, key_hash, key_prefix, label) values ($1, $2, $3, $4, $5)", [k.id, k.userId, k.hash, k.prefix, k.label]);
   }
   async findApiKeyByHash(hash: string): Promise<ApiKeyRecord | null> {
-    const r = await this.one("select * from public.api_keys where key_hash = $1", [hash]);
+    return this.toApiKey(await this.one("select * from public.api_keys where key_hash = $1", [hash]));
+  }
+  async getApiKey(id: string): Promise<ApiKeyRecord | null> {
+    return this.toApiKey(await this.one("select * from public.api_keys where id = $1", [id]));
+  }
+  private toApiKey(r: Record<string, unknown> | undefined): ApiKeyRecord | null {
     return r
-      ? { id: String(r.id), userId: String(r.user_id), label: String(r.label), prefix: String(r.key_prefix), createdAt: iso(r.created_at)!, revoked: r.revoked_at != null }
+      ? {
+          id: String(r.id),
+          userId: String(r.user_id),
+          label: String(r.label),
+          prefix: String(r.key_prefix),
+          createdAt: iso(r.created_at)!,
+          revoked: r.revoked_at != null,
+          spendLimitMicrocents: r.spend_limit_microcents == null ? null : Number(r.spend_limit_microcents),
+          spentMicrocents: Number(r.spent_microcents ?? 0),
+        }
       : null;
+  }
+  async setApiKeySpendLimit(id: string, limitMicrocents: number | null) {
+    await this.db.query("update public.api_keys set spend_limit_microcents = $2 where id = $1", [id, limitMicrocents]);
   }
   async touchApiKey(id: string) {
     // Throttled in SQL: at most one write per key per minute.
@@ -305,7 +323,7 @@ export class PostgresStore implements Store {
     const r = await this.one("select balance_microcents, promo_microcents from public.credit_balances where user_id = $1", [userId]);
     return r ? { balanceMicrocents: Number(r.balance_microcents), promoMicrocents: Number(r.promo_microcents) } : null;
   }
-  async debitCredits(userId: string, microcents: number): Promise<CreditBalance | null> {
+  async debitCredits(userId: string, microcents: number, apiKeyId?: string | null): Promise<CreditBalance | null> {
     // One statement, so it is atomic without a transaction (the pool may hand out any connection).
     // `for update` makes concurrent debits of one buyer queue, and each sees the balance the previous one left.
     const r = await this.one(
@@ -318,9 +336,14 @@ export class PostgresStore implements Store {
                 updated_at         = now()
            from prev where b.user_id = prev.user_id
          returning b.user_id
+       ), spent as (
+         -- Runs only if the balance was debited (joins upd), in the same statement.
+         update public.api_keys k set spent_microcents = k.spent_microcents + $2::bigint
+           from upd where k.id = $3::text and k.user_id = upd.user_id
+         returning k.id
        )
        select prev.balance_microcents, prev.promo_microcents from prev join upd using (user_id)`,
-      [userId, microcents],
+      [userId, microcents, apiKeyId ?? null],
     );
     return r ? { balanceMicrocents: Number(r.balance_microcents), promoMicrocents: Number(r.promo_microcents) } : null;
   }

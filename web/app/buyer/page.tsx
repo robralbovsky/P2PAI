@@ -11,6 +11,7 @@ import { requireUser } from "@/lib/supabase/server";
 import { revokeApiKey } from "./actions";
 import { BuyCreditsPanel } from "./buy-credits-panel";
 import { CreateKeyPanel } from "./create-key-panel";
+import { KeyLimitForm } from "./key-limit-form";
 
 export const dynamic = "force-dynamic";
 export const metadata = { title: "API dashboard · VRAMGrid" };
@@ -22,6 +23,8 @@ interface KeyRow {
   created_at: string;
   revoked_at: string | null;
   last_used_at: string | null;
+  spend_limit_microcents: number | string | null;
+  spent_microcents: number | string;
 }
 interface RequestRow {
   id: string;
@@ -44,7 +47,7 @@ export default async function BuyerDashboard({ searchParams }: { searchParams: P
   const since = new Date(Date.now() - 30 * 86_400_000).toISOString();
   const [balanceRes, keysRes, recentRes, monthRes, models] = await Promise.all([
     supabase.from("credit_balances").select("balance_microcents").maybeSingle(),
-    supabase.from("api_keys").select("id, key_prefix, label, created_at, revoked_at, last_used_at").order("created_at", { ascending: false }),
+    supabase.from("api_keys").select("id, key_prefix, label, created_at, revoked_at, last_used_at, spend_limit_microcents, spent_microcents").order("created_at", { ascending: false }),
     supabase
       .from("requests")
       .select("id, api_key_id, model, status, attempts, prompt_tokens, completion_tokens, cost_microcents, error, created_at")
@@ -135,6 +138,8 @@ export default async function BuyerDashboard({ searchParams }: { searchParams: P
                     <th className={th}>Key</th>
                     <th className={th}>Created</th>
                     <th className={th}>Last used</th>
+                    <th className={th}>Spent</th>
+                    <th className={th}>Spend limit</th>
                     <th className={th}>Status</th>
                     <th className={th} />
                   </tr>
@@ -146,6 +151,14 @@ export default async function BuyerDashboard({ searchParams }: { searchParams: P
                       <td className={`${td} font-mono text-xs`}>{k.key_prefix}…</td>
                       <td className={`${td} text-zinc-500`}>{timeAgo(k.created_at)}</td>
                       <td className={`${td} text-zinc-500`}>{timeAgo(k.last_used_at)}</td>
+                      <td className={`${td} tabular-nums`}>{formatUsd(Number(k.spent_microcents ?? 0))}</td>
+                      <td className={td}>
+                        {k.revoked_at ? (
+                          <span className="text-zinc-500">{k.spend_limit_microcents == null ? "none" : formatUsd(Number(k.spend_limit_microcents))}</span>
+                        ) : (
+                          <KeyLimitForm id={k.id} limitUsd={k.spend_limit_microcents == null ? "" : (Number(k.spend_limit_microcents) / 100_000_000).toFixed(2)} />
+                        )}
+                      </td>
                       <td className={td}>{k.revoked_at ? <Badge tone="red">revoked</Badge> : <Badge tone="green">active</Badge>}</td>
                       <td className={`${td} text-right`}>
                         {!k.revoked_at ? (

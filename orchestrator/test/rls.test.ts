@@ -396,3 +396,29 @@ describe("Trusted hosts and batches (006_trusted_hosts_and_batches.sql)", () => 
     });
   });
 });
+
+describe("API key spend limits (007_key_spend_limits.sql)", () => {
+  let db: PGlite;
+  const q = (sql: string, params: unknown[] = []) => db.query<Record<string, unknown>>(sql, params);
+  before(async () => {
+    ({ db } = await startPglite());
+    await createUsers(db, [ALICE, BOB]);
+    await q("insert into api_keys (id, user_id, key_hash, key_prefix, label) values ('kb', $1, 'hb', 'sk-b', 'bob'), ('ka', $2, 'ha', 'sk-a', 'alice')", [BOB, ALICE]);
+  });
+  after(() => db.close());
+
+  it("owners set and read their key's limit and spend, but cannot change spend or touch others' keys", async () => {
+    await asUser(db, BOB, async () => {
+      await q("update api_keys set spend_limit_microcents = 500000000 where id = 'kb'");
+      assert.deepEqual((await q("select id, spend_limit_microcents, spent_microcents from api_keys")).rows.map((r) => [r.id, Number(r.spend_limit_microcents), Number(r.spent_microcents)]), [
+        ["kb", 500_000_000, 0],
+      ]);
+      await assert.rejects(q("update api_keys set spent_microcents = 0 where id = 'kb'"), /permission denied/);
+      const other = await q("update api_keys set spend_limit_microcents = 1 where id = 'ka'");
+      assert.equal(other.affectedRows ?? 0, 0, "RLS hides other users' keys");
+      await assert.rejects(q("update api_keys set spend_limit_microcents = -1 where id = 'kb'"), /api_keys_spend_limit_nonnegative/);
+      await q("insert into api_keys (user_id, key_hash, key_prefix, label, spend_limit_microcents) values ($1, 'hb2', 'sk-b2', 'capped', 100)", [BOB]);
+    });
+    assert.equal(Number((await q("select spend_limit_microcents from api_keys where id = 'ka'")).rows[0]!.spend_limit_microcents ?? -1), -1);
+  });
+});

@@ -304,14 +304,27 @@ whenever you re-run 003). The orchestrator refuses to start against a database w
 
 - Every new account gets **$1.00 of starter credit**, tracked separately as `credit_balances.promo_microcents`.
 - A request needs a balance above zero to start; otherwise it gets **402** `insufficient_quota` (OpenAI error shape)
-  and no host is used. Each attempt is debited when it ends, starter credit first. A request that starts may take the
-  balance slightly below zero; the next purchase covers it.
+  and no host is used. Each attempt is debited when it ends, starter credit first.
+- While a request runs, its worst-case cost is held against the balance, so many requests at once can't spend more than
+  the account has. When the balance is low, `max_tokens` is lowered to what it can pay for (the reply ends with
+  `finish_reason: "length"`); if it can't pay for even one token, the request gets 402.
 - Hosts are paid 80% only of work the buyer paid for with **bought** credit. Work paid for with starter credit or
   overdraft is recorded in `usage_ledger` with `payout_microcents = 0`, so free signups can't be turned into cash.
 - A buyer whose request lands on **their own machine** pays nothing and the machine earns nothing.
 
 In SQLite mode (local dev) the dev user starts with $100 of bought credit. Users you mint with `npm run key:create`
 start at $0, so their requests get 402 until they have a balance.
+
+### Rate limits and key spend limits
+
+Run [`007_key_spend_limits.sql`](supabase/migrations/007_key_spend_limits.sql).
+
+- **Per key:** `P2P_RATE_LIMIT_RPM` requests per minute (default 120). Above it: 429 `rate_limit_exceeded` with a
+  `Retry-After` header (the OpenAI SDKs retry these automatically).
+- **Per account:** `P2P_MAX_CONCURRENT_PER_USER` requests running at once (default 8). Batch API work doesn't count.
+- **Spend limit per key:** buyers set it on the API dashboard when creating a key, or later in the keys table (empty = no
+  limit). The dashboard shows what each key has spent. A key at its limit gets 402 `key_spend_limit_reached`, and its
+  batches stop. Useful for keys given to scripts, teammates or client apps, and it caps the damage of a leaked key.
 
 ### Host earnings as API credit
 

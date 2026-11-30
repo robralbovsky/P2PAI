@@ -194,6 +194,24 @@ function contract(name: string, setup: () => Promise<{ store: Store; fund: Fund;
       assert.equal(await store.getBatch("batch_1"), null);
     });
 
+    it("adds a debit to the API key's spend and stores its limit", async () => {
+      await store.createApiKey({ id: "key-lim", userId: U2, hash: "f".repeat(64), prefix: "sk-p2p-lim", label: "limited" });
+      let k = (await store.getApiKey("key-lim"))!;
+      assert.deepEqual([k.spendLimitMicrocents, k.spentMicrocents], [null, 0]);
+      assert.equal(await store.getApiKey("missing"), null);
+      await store.setApiKeySpendLimit("key-lim", 5000);
+      await fund(U2, 10_000, 0);
+      await store.debitCredits(U2, 1200, "key-lim");
+      await store.debitCredits(U2, 300, "key-lim");
+      await store.debitCredits(U2, 999); // no key: the key's spend is untouched
+      k = (await store.findApiKeyByHash("f".repeat(64)))!;
+      assert.deepEqual([k.spendLimitMicrocents, k.spentMicrocents], [5000, 1500]);
+      assert.equal((await store.getCreditBalance(U2))!.balanceMicrocents, 10_000 - 1200 - 300 - 999);
+      const U3 = "33333333-3333-4333-8333-333333333333";
+      assert.equal(await store.debitCredits(U3, 10, "key-lim"), null);
+      assert.equal((await store.getApiKey("key-lim"))!.spentMicrocents, 1500, "no balance row: nothing charged to the key either");
+    });
+
     it("debits credit atomically, starter credit first, and may overdraw", async () => {
       const U3 = "33333333-3333-4333-8333-333333333333"; // no balance row
       assert.equal(await store.getCreditBalance(U3), null);

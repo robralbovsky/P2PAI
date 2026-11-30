@@ -133,6 +133,7 @@ describe("p2pai end-to-end", () => {
       P2P_FIRST_TOKEN_TIMEOUT_MS: "10000",
       P2P_STALL_TIMEOUT_MS: "5000",
       P2P_QUEUE_TIMEOUT_MS: "5000",
+      P2P_MAX_CONCURRENT_PER_USER: "2",
     });
     await waitFor("orchestrator /health", async () => (await fetch(`${base}/health`)).ok);
     hostJoin = (await adminPost("/admin/join-tokens", { userId: "host-e2e", label: "e2e hosts" })).token;
@@ -437,6 +438,60 @@ describe("p2pai end-to-end", () => {
       return x.status === "cancelled" && x;
     });
     assert.deepEqual([cancelled.output_file_id, cancelled.error_file_id, cancelled.request_counts.completed], [null, null, 0]);
+  });
+
+  it("lowers max_tokens to what a small balance covers instead of overdrawing it", async () => {
+    // mock-echo has no size, so it is priced as medium: 8 µ¢ per prompt token, 24 per completion token.
+    // Worst-case prompt tokens = bytes + 16 per message + 64 = 19 + 16 + 64 = 99 → 792 µ¢; 3 tokens more = 864.
+    await withDb((s) => s.setDevCredits("buyer-thin", { balanceMicrocents: 864, promoMicrocents: 0 }));
+    const key = (await adminPost("/admin/keys", { userId: "buyer-thin", label: "thin" })).key;
+    const body: any = await (await chat({ model: "mock-echo", messages: [{ role: "user", content: "a b c d e f g h i j" }] }, key)).json();
+    assert.equal(body.choices[0].message.content, "Echo: a b");
+    assert.equal(body.choices[0].finish_reason, "length");
+    assert.ok((await creditOf("buyer-thin"))!.balanceMicrocents >= 0, "never below zero");
+  });
+
+  it("enforces a key's spend limit and records what the key spent", async () => {
+    await fund("buyer-cap", 5);
+    const key = await adminPost("/admin/keys", { userId: "buyer-cap", label: "capped" });
+    const ok: any = await (await chat({ model: "mock-echo", messages: [{ role: "user", content: "first" }] }, key.key)).json();
+    const [row] = (await admin(`/admin/requests/${ok.id}`)).ledger;
+    const spent = (await withDb((s) => s.getApiKey(key.id)))!.spentMicrocents;
+    assert.equal(spent, row.costMicrocents);
+    await withDb((s) => s.setApiKeySpendLimit(key.id, spent));
+    const res = await chat({ model: "mock-echo", messages: [{ role: "user", content: "second" }] }, key.key);
+    const err: any = await res.json();
+    assert.equal(res.status, 402);
+    assert.equal(err.error.code, "key_spend_limit_reached");
+    await withDb((s) => s.setApiKeySpendLimit(key.id, null));
+    assert.equal((await chat({ model: "mock-echo", messages: [{ role: "user", content: "third" }] }, key.key)).status, 200, "limit removed");
+  });
+
+  it("limits requests running at once per account (429, OpenAI shape)", async () => {
+    await fund("buyer-busy", 5);
+    const key = (await adminPost("/admin/keys", { userId: "buyer-busy", label: "busy" })).key;
+    const long = Array.from({ length: 120 }, (_, i) => `w${i}`).join(" ");
+    const results = await Promise.all([0, 1, 2].map(() => chat({ model: "mock-echo", messages: [{ role: "user", content: long }] }, key)));
+    const statuses = results.map((r) => r.status).sort();
+    assert.deepEqual(statuses, [200, 200, 429], "P2P_MAX_CONCURRENT_PER_USER=2 in this test");
+    const limited: any = await results.find((r) => r.status === 429)!.json();
+    assert.deepEqual([limited.error.type, limited.error.code], ["requests", "rate_limit_exceeded"]);
+    await Promise.all(results.filter((r) => r.status === 200).map((r) => r.text()));
+  });
+
+  it("rate-limits each key per minute with Retry-After", async () => {
+    const key = (await adminPost("/admin/keys", { userId: "buyer-fast", label: "fast" })).key;
+    let limited: Response | null = null;
+    for (let i = 0; i < 125 && !limited; i++) {
+      // An unknown model is answered without using a host, so this is quick; the limit is checked first.
+      const res = await chat({ model: "not-served:1b", messages: [{ role: "user", content: "x" }] }, key);
+      if (res.status === 429) limited = res;
+      else await res.text();
+    }
+    assert.ok(limited, "429 within the default 120 requests per minute");
+    assert.ok(Number(limited!.headers.get("retry-after")) >= 1);
+    assert.equal(((await limited!.json()) as any).error.code, "rate_limit_exceeded");
+    assert.equal((await chat({ model: "mock-echo", messages: [{ role: "user", content: "other key" }] })).status, 200, "other keys unaffected");
   });
 
   it("rejects enrollment with an unknown join token", async () => {

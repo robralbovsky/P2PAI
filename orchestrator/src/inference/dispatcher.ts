@@ -18,8 +18,9 @@ import type { Store } from "../db/store";
 import { log } from "../log";
 import type { Registry } from "../nodes/registry";
 import type { Verifier } from "../nodes/verifier";
-import { creditUsage } from "../util/tokens";
+import { creditUsage, promptTokenCap } from "../util/tokens";
 import { describeOutcome, measuredTps, runAttempt } from "./attempt";
+import { type Reservation, SpendGuard } from "./spend-guard";
 
 export interface CompletionRequest {
   requestId: string;
@@ -35,6 +36,8 @@ export interface CompletionRequest {
   trusted?: boolean;
   /** Batch API work: idle hosts only, never queues, at BATCH_PRICE_MULTIPLIER. */
   batch?: boolean;
+  /** The API key's own limit, when its owner set one on the dashboard. */
+  spendLimit?: { limitMicrocents: number; spentMicrocents: number } | null;
 }
 
 export interface CompletionSink {
@@ -62,7 +65,18 @@ export interface CompletionResult {
   error: DispatchError | null;
 }
 
+const usd = (microcents: number) => `$${(microcents / 100_000_000).toFixed(2)}`;
+
+interface AttemptState {
+  rows: number;
+  /** The request's cost reservation, released by run() however the request ends. */
+  hold: Reservation | null;
+}
+
 export class Dispatcher {
+  /** Worst-case cost of every in-flight request, per buyer and per key (see admit()). */
+  readonly guard = new SpendGuard();
+
   constructor(
     private readonly store: Store,
     private readonly registry: Registry,
@@ -73,8 +87,13 @@ export class Dispatcher {
   /** Every request leaves at least one usage_ledger row, even if no node was ever assigned. */
   async run(req: CompletionRequest, sink: CompletionSink, signal: AbortSignal): Promise<CompletionResult> {
     const started = Date.now();
-    const state = { rows: 0 };
-    const result = await this.runAttempts(req, sink, signal, state);
+    const state: AttemptState = { rows: 0, hold: null };
+    let result: CompletionResult;
+    try {
+      result = await this.runAttempts(req, sink, signal, state);
+    } finally {
+      state.hold?.release();
+    }
     if (state.rows === 0) {
       await this.store.addUsageEntry({
         requestId: req.requestId,
@@ -98,7 +117,7 @@ export class Dispatcher {
     return result;
   }
 
-  private async runAttempts(req: CompletionRequest, sink: CompletionSink, signal: AbortSignal, state: { rows: number }): Promise<CompletionResult> {
+  private async runAttempts(req: CompletionRequest, sink: CompletionSink, signal: AbortSignal, state: AttemptState): Promise<CompletionResult> {
     const exclude = new Set<string>();
     const nodes: string[] = [];
     let delivered = "";
@@ -132,7 +151,7 @@ export class Dispatcher {
       });
     }
 
-    // Checked once, before any work: a request that starts may overdraw the balance by its own cost.
+    // Checked once, before any work. admit() then holds the request's worst-case cost until it ends.
     const buyer = req.userId;
     const balance = buyer ? await this.store.getCreditBalance(buyer) : null;
     if (!buyer || !balance || balance.balanceMicrocents <= 0) {
@@ -143,6 +162,10 @@ export class Dispatcher {
         message: "Your credit balance is empty. Add credits on the API dashboard to keep sending requests.",
       });
     }
+    const admission = this.admit(req, buyer, balance.balanceMicrocents);
+    if ("error" in admission) return result("failed", null, admission.error);
+    state.hold = admission.hold;
+    const baseParams = admission.params;
     // Share of host payout that is backed by bought credit. Updated by every debit; used as is for an
     // attempt that costs the buyer nothing (a failover host re-reading the prompt).
     let paidShare = balance.promoMicrocents > 0 ? 0 : 1;
@@ -165,7 +188,7 @@ export class Dispatcher {
       }
 
       const continuation = delivered.length ? delivered : null;
-      const params: InferParams = { ...req.params };
+      const params: InferParams = { ...baseParams };
       if (params.max_tokens !== undefined) {
         const remaining = params.max_tokens - completionTokens;
         if (remaining <= 0) return result("completed", "length", null);
@@ -216,7 +239,7 @@ export class Dispatcher {
             billPrompt,
           });
       if (price.costMicrocents > 0) {
-        const before = await this.store.debitCredits(buyer, price.costMicrocents);
+        const before = await this.store.debitCredits(buyer, price.costMicrocents, req.apiKeyId);
         if (before) {
           paidShare = splitDebit(before, price.costMicrocents).paidMicrocents / price.costMicrocents;
         } else {
@@ -278,6 +301,78 @@ export class Dispatcher {
       code: "upstream_failed",
       message: `Request failed after ${attempts} attempts (${lastFailure}).`,
     });
+  }
+
+  /**
+   * Decide whether a request may start, and hold its worst-case cost until it ends, so that concurrent
+   * requests can't jointly spend more than the balance or the key's limit:
+   *  - too many requests running for this account → 429 (interactive only; batch work is paced by its runner);
+   *  - the key's spend limit is used up → 402;
+   *  - available = balance (or key limit left) minus what running requests have reserved; worst-case price is
+   *    the dearest host for this model and route, and prompt tokens are bounded by bytes (the most a host may claim);
+   *  - max_tokens is lowered to what `available` pays for when needed (finish_reason "length", like other
+   *    providers); if not even one token is affordable → 402.
+   */
+  private admit(
+    req: CompletionRequest,
+    buyer: string,
+    balanceMicrocents: number,
+  ): { hold: Reservation; params: InferParams } | { error: DispatchError } {
+    const limit = this.cfg.maxConcurrentPerUser;
+    if (!req.batch && limit > 0 && this.guard.inflight(buyer) >= limit) {
+      return {
+        error: {
+          httpStatus: 429,
+          type: "requests",
+          code: "rate_limit_exceeded",
+          message: `Too many requests running at once for this account (limit ${limit}). Retry when one finishes.`,
+        },
+      };
+    }
+    const keyLimit = req.spendLimit ?? null;
+    if (keyLimit && keyLimit.spentMicrocents >= keyLimit.limitMicrocents) {
+      return {
+        error: {
+          httpStatus: 402,
+          type: "insufficient_quota",
+          code: "key_spend_limit_reached",
+          message: `This API key has reached its spend limit of ${usd(keyLimit.limitMicrocents)}. Raise or remove the limit on the API dashboard.`,
+        },
+      };
+    }
+
+    const worst = routePrice(modelPrice(req.model, this.registry.maxSizeBytes(req.model), this.cfg.modelPrices), {
+      trusted: req.trusted === true,
+      batch: req.batch === true,
+    }).price;
+    const perToken = Math.max(1, worst.completionMicrocentsPerToken);
+    const promptCost = promptTokenCap(req.messages, null) * worst.promptMicrocentsPerToken;
+    const fromBalance = balanceMicrocents - this.guard.reservedFor(buyer);
+    const fromKey = keyLimit && req.apiKeyId ? keyLimit.limitMicrocents - keyLimit.spentMicrocents - this.guard.reservedForKey(req.apiKeyId) : Infinity;
+    const available = Math.min(fromBalance, fromKey);
+    const affordable = Math.floor((available - promptCost) / perToken);
+    if (affordable < 1) {
+      const byKey = fromKey < fromBalance;
+      return {
+        error: {
+          httpStatus: 402,
+          type: "insufficient_quota",
+          code: byKey ? "key_spend_limit_reached" : "insufficient_quota",
+          message: byKey
+            ? "This API key's remaining spend limit can't cover this request (including requests still running). Raise the limit on the API dashboard."
+            : "Your balance can't cover this request (including requests still running). Add credits on the API dashboard, or wait for running requests to finish.",
+        },
+      };
+    }
+
+    const requested = req.params.max_tokens;
+    let maxTokens = requested;
+    if (requested !== undefined ? requested > affordable : affordable < this.cfg.reserveCompletionTokens) {
+      maxTokens = affordable;
+      log.info("max_tokens lowered to what the balance covers", { requestId: req.requestId, requested: requested ?? null, maxTokens });
+    }
+    const hold = this.guard.reserve(buyer, req.apiKeyId, promptCost + (maxTokens ?? this.cfg.reserveCompletionTokens) * perToken);
+    return { hold, params: maxTokens === requested ? req.params : { ...req.params, max_tokens: maxTokens } };
   }
 }
 

@@ -135,6 +135,17 @@ export class Registry extends EventEmitter {
     return [...byId.values()].sort((a, b) => a.id.localeCompare(b.id));
   }
 
+  /** Largest weight size any live host reports for this model (the price ceiling); null if unknown. */
+  maxSizeBytes(model: string): number | null {
+    let max: number | null = null;
+    for (const s of this.online()) {
+      if (s.quarantined) continue;
+      const size = s.model(model)?.sizeBytes;
+      if (size && size > (max ?? 0)) max = size;
+    }
+    return max;
+  }
+
   /** Operator vetting for the premium route. Persists, and applies to a connected session at once. */
   async setTrusted(nodeId: string, trusted: boolean) {
     await this.store.setNodeTrusted(nodeId, trusted);

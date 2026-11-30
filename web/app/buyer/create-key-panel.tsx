@@ -18,6 +18,15 @@ export function CreateKeyPanel() {
             className="w-full rounded-md border border-zinc-800 bg-zinc-900 px-3 py-2 text-sm text-zinc-100 placeholder:text-zinc-600 focus:border-emerald-500 focus:outline-none"
           />
         </label>
+        <label className="w-40">
+          <span className="mb-1 block text-xs font-medium text-zinc-400">Spend limit ($, optional)</span>
+          <input
+            name="limit"
+            inputMode="decimal"
+            placeholder="no limit"
+            className="w-full rounded-md border border-zinc-800 bg-zinc-900 px-3 py-2 text-sm text-zinc-100 placeholder:text-zinc-600 focus:border-emerald-500 focus:outline-none"
+          />
+        </label>
         <SubmitButton pendingText="Creating…">Create API key</SubmitButton>
       </form>
       {state.error ? (
