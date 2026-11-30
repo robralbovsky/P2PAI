@@ -34,9 +34,9 @@ Read it before changing anything; update it when a decision changes.
 |-----------------|----------------------------------------------------------------------------|
 | `orchestrator/` | HTTP + WebSocket server. OpenAI-compatible API, host registry, routing, failover, verification benchmarks, token ledger. |
 | `host-agent/`   | CLI run by hosts. Detects hardware, connects **outbound** over WebSocket (no open ports, NAT-safe), reports idle status, runs inference against a local backend. |
-| `web/`          | Next.js 16 + Tailwind 4 + Supabase Auth. Landing, Host dashboard, Buyer dashboard. Reads/writes Supabase directly under RLS; never holds a service key. |
+| `web/`          | Next.js 16 + Tailwind 4 + Supabase Auth. Landing, Host dashboard, Buyer dashboard. Reads/writes Supabase directly under RLS. The service-role key is used only by the Stripe webhook (`lib/supabase/admin.ts`). |
 | `shared/`       | Wire protocol (zod), key/token generation + hashing (`@p2pai/shared/keys`, server-only), pricing (`@p2pai/shared/pricing`). One source of truth for every workspace. |
-| `supabase/migrations/` | Postgres schema + RLS. `001_init.sql` is applied via the Supabase SQL editor; the orchestrator never runs DDL. |
+| `supabase/migrations/` | Postgres schema + RLS, numbered and idempotent (`001_init.sql`, `002_stripe_credits.sql`), pasted into the Supabase SQL editor in order; the orchestrator never runs DDL. Tests apply every file. |
 
 ### Key decisions (and why)
 1. **TypeScript everywhere (Node ≥ 22.13).** One language, one toolchain, shared protocol types.
@@ -88,6 +88,14 @@ Read it before changing anything; update it when a decision changes.
 13. **Orchestrator URL has one canonical form per audience** (`@p2pai/shared/urls`): buyers get `https://`
     (`toHttpUrl`), agents get `wss://` (`toWsUrl`). The web derives both from `NEXT_PUBLIC_ORCHESTRATOR_URL`;
     the agent accepts either. Dashboard snippets are pure functions in `web/lib/snippets.ts` (unit-tested).
+
+14. **Credits only go up through one function.** Stripe Checkout (`web/app/api/stripe/*`): the checkout route takes
+    the user from the Supabase session and the Price from env (`STRIPE_PRICE_5`/`_10`; the client sends only a pack id).
+    The webhook verifies the signature over the raw body, credits only paid USD sessions whose `metadata.credits_cents`
+    is a known pack and ≤ `amount_total` (`web/lib/stripe-credit.ts`), and calls `credit_user_from_stripe()` with the
+    service role. That function is `security definer`, executable by `service_role` only, and idempotent on the
+    Checkout Session id (`stripe_payments` PK), so webhook retries never double-credit. Balances are micro-cents in
+    `credit_balances`.
 
 ### Request lifecycle
 1. Buyer sends `POST /v1/chat/completions` with `Authorization: Bearer <api key>` (stored as SHA-256).
@@ -176,6 +184,9 @@ from `.env` are seeded as secrets of the user `local-dev`.
 | `P2P_ORCHESTRATOR_URL` | `ws://localhost:8787` | Agent: where to connect |
 | `NEXT_PUBLIC_SUPABASE_URL` / `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` | — | `web/.env.local`; anon key also accepted as `NEXT_PUBLIC_SUPABASE_ANON_KEY` |
 | `NEXT_PUBLIC_ORCHESTRATOR_URL` | `http://localhost:8787` | `web/.env.local`; shown in curl and host setup commands |
+| `STRIPE_SECRET_KEY` / `STRIPE_WEBHOOK_SECRET` | — | Web (server-only): create Checkout Sessions / verify webhook signatures |
+| `STRIPE_PRICE_5` / `STRIPE_PRICE_10` | — | Web (server-only): Stripe Price ids for the $5 / $10 one-time credit packs |
+| `SUPABASE_SERVICE_ROLE_KEY` | — | Web (server-only): used only by the Stripe webhook to call `credit_user_from_stripe()` |
 
 ## 5. Roadmap
 
@@ -205,7 +216,9 @@ balance enforcement, daily ledger roll-ups (free-tier DB size), canonical model 
   SIGTERM drain, DB-aware `/health`; web Vercel-ready (Root Directory `web`, `web/vercel.json`), `https→wss`
   in the host setup command, Windows `cmd` curl snippet.
 - Next: actually deploy (VM + tunnel + Vercel), then the items below. Deferred Phase 2 items come first.
-- Web on Vercel Hobby. Stripe Checkout for buyer credits; Stripe Connect Express onboarding for hosts;
+- ✅ Stripe Checkout prepaid credit packs ($5 / $10): `002_stripe_credits.sql`, checkout + webhook routes, Buyer Dashboard
+  balance and Buy Credits panel. Next: the orchestrator debits `credit_balances` per request and refuses (402) at zero.
+- Web on Vercel Hobby. Stripe Connect Express onboarding for hosts;
   scheduled payout job from the ledger (min payout threshold, holdback for fraud window).
 - Signed agent releases (single binary, macOS launchd plist for auto-start), auto-update channel.
 - OpenRouter provider listing: uptime, latency and throughput metrics endpoint.

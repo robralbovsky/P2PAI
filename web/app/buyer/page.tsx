@@ -1,4 +1,5 @@
-// Buyer API Key Dashboard: keys, network models, recent requests and spend, curl playground.
+// Buyer API Key Dashboard: credit balance + Stripe credit packs, keys, network models, recent requests
+// and spend, curl playground.
 import { formatUsd } from "@p2pai/shared/pricing";
 import { AutoRefresh, SnippetTabs, SubmitButton } from "@/components/client";
 import { Badge, Card, Empty, Notice, SectionTitle, Stat, fmtInt, td, th, timeAgo } from "@/components/ui";
@@ -7,6 +8,7 @@ import { getModels } from "@/lib/orchestrator";
 import { curlUnix, curlWindowsCmd, pythonSdk } from "@/lib/snippets";
 import { requireUser } from "@/lib/supabase/server";
 import { revokeApiKey } from "./actions";
+import { BuyCreditsPanel } from "./buy-credits-panel";
 import { CreateKeyPanel } from "./create-key-panel";
 
 export const dynamic = "force-dynamic";
@@ -35,10 +37,12 @@ interface RequestRow {
 
 const statusTone = (s: string) => (s === "completed" ? "green" : s === "running" ? "amber" : s === "client_closed" ? "zinc" : "red");
 
-export default async function BuyerDashboard() {
+export default async function BuyerDashboard({ searchParams }: { searchParams: Promise<{ checkout?: string | string[] }> }) {
   const { supabase } = await requireUser("/buyer");
+  const checkout = (await searchParams).checkout;
   const since = new Date(Date.now() - 30 * 86_400_000).toISOString();
-  const [keysRes, recentRes, monthRes, models] = await Promise.all([
+  const [balanceRes, keysRes, recentRes, monthRes, models] = await Promise.all([
+    supabase.from("credit_balances").select("balance_microcents").maybeSingle(),
     supabase.from("api_keys").select("id, key_prefix, label, created_at, revoked_at, last_used_at").order("created_at", { ascending: false }),
     supabase
       .from("requests")
@@ -50,6 +54,7 @@ export default async function BuyerDashboard() {
     getModels(),
   ]);
   const error = keysRes.error ?? recentRes.error ?? monthRes.error;
+  const balance = Number((balanceRes.data as { balance_microcents: number } | null)?.balance_microcents ?? 0);
   const keys = (keysRes.data ?? []) as KeyRow[];
   const recent = (recentRes.data ?? []) as RequestRow[];
   const month = (monthRes.data ?? []) as Pick<RequestRow, "prompt_tokens" | "completion_tokens" | "cost_microcents">[];
@@ -81,14 +86,31 @@ export default async function BuyerDashboard() {
         </p>
       </div>
 
-      {error ? <Notice tone="red">Could not load your data: {error.message}. Has supabase/migrations/001_init.sql been applied?</Notice> : null}
+      {checkout === "success" ? (
+        <Notice tone="green">
+          Payment received, thank you. Your credits appear here as soon as Stripe confirms the payment (usually a few seconds).
+        </Notice>
+      ) : checkout === "cancelled" ? (
+        <Notice tone="amber">Checkout cancelled. You were not charged.</Notice>
+      ) : null}
 
-      <div className="grid gap-4 sm:grid-cols-4">
+      {error ? <Notice tone="red">Could not load your data: {error.message}. Has supabase/migrations/001_init.sql been applied?</Notice> : null}
+      {balanceRes.error ? (
+        <Notice tone="red">Could not load your credit balance: {balanceRes.error.message}. Has supabase/migrations/002_stripe_credits.sql been applied?</Notice>
+      ) : null}
+
+      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-5">
+        <Stat label="Credit balance" value={formatUsd(balance)} hint="prepaid" />
         <Stat label="Active keys" value={activeKeys} />
         <Stat label="Requests (30d)" value={fmtInt(month.length)} />
         <Stat label="Tokens (30d)" value={fmtInt(totals.tokens)} />
-        <Stat label="Spend (30d)" value={formatUsd(totals.cost)} hint="metered, billing in Phase 3" />
+        <Stat label="Spend (30d)" value={formatUsd(totals.cost)} hint="metered" />
       </div>
+
+      <section>
+        <SectionTitle title="Buy credits" subtitle="Prepaid packs, paid with Stripe Checkout. One-time payment, no subscription." />
+        <BuyCreditsPanel />
+      </section>
 
       <section>
         <SectionTitle title="API keys" subtitle="Keys are shown once at creation and stored only as a SHA-256 hash." />

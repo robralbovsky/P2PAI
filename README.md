@@ -256,14 +256,46 @@ Production behaviour:
    | `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` | `sb_publishable_...` (or `NEXT_PUBLIC_SUPABASE_ANON_KEY` on older projects) |
    | `NEXT_PUBLIC_ORCHESTRATOR_URL` | `https://api.YOURDOMAIN.com`. Use the `https://` form: the Host Dashboard converts it to `wss://` for the agent's `--orchestrator` flag, and the buyer curl and SDK snippets keep `https://`. |
    | `NEXT_PUBLIC_AGENT_REPO_URL` | optional; defaults to this repo |
+   | `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, `STRIPE_PRICE_5`, `STRIPE_PRICE_10`, `SUPABASE_SERVICE_ROLE_KEY` | for credit packs, see [Stripe credit packs](#stripe-credit-packs) below. Server-only: never prefix them with `NEXT_PUBLIC_`. |
 
-   Never add the Supabase `service_role` / secret key: the web app doesn't need it.
+   The Supabase service-role / secret key is used by one route only, the Stripe webhook, to call
+   `credit_user_from_stripe()`. Every dashboard query still runs under the signed-in user's RLS session.
 4. Click **Deploy**. `NEXT_PUBLIC_*` values are inlined at build time, so redeploy after you change them.
 5. In Supabase, open **Authentication → URL Configuration**. Set **Site URL** to `https://YOUR-APP.vercel.app` and add
    `https://YOUR-APP.vercel.app/auth/confirm` to **Redirect URLs**.
 6. On the VM, set `P2P_CORS_ORIGIN=https://YOUR-APP.vercel.app` in `/opt/p2pai/.env`, then run `sudo systemctl restart p2pai-orchestrator`.
 
 To check the same build locally: `npm ci && npm run build -w web`.
+
+### Stripe credit packs
+
+Buyers prepay with Stripe Checkout: **$5** and **$10** packs on the Buyer Dashboard. Stripe has no monthly fee; it
+takes its standard per-payment fee from each purchase. Do everything in **test mode** first.
+
+1. **Schema:** paste [`supabase/migrations/002_stripe_credits.sql`](supabase/migrations/002_stripe_credits.sql) into
+   Supabase → SQL Editor → Run (after `001_init.sql`; safe to re-run). It adds `credit_balances` (micro-cents),
+   `stripe_payments` (one row per Checkout Session) and `credit_user_from_stripe()`, which only the service role can call.
+2. **Prices:** Stripe Dashboard → Product catalog → Add product, e.g. "p2pAI credits", with two **one-time** USD prices:
+   $5.00 and $10.00. Copy their ids (`price_...`) into `STRIPE_PRICE_5` and `STRIPE_PRICE_10`.
+3. **API key:** Developers → API keys → Secret key (`sk_test_...`) → `STRIPE_SECRET_KEY`.
+4. **Webhook:** Developers → Webhooks → Add destination → endpoint `https://YOUR-APP.vercel.app/api/stripe/webhook`,
+   events `checkout.session.completed` and `checkout.session.async_payment_succeeded`. Copy its signing secret
+   (`whsec_...`) into `STRIPE_WEBHOOK_SECRET`.
+5. **Service key:** Supabase → Project Settings → API Keys → `service_role` (or a secret key, `sb_secret_...`) →
+   `SUPABASE_SERVICE_ROLE_KEY`.
+6. Add all five to Vercel (Production; Preview too if you test there) and redeploy. Buy a pack with card
+   `4242 4242 4242 4242`, any future date and any CVC. The balance updates within seconds of the redirect back.
+
+How it is kept honest: the checkout route takes the user from the Supabase session and the price from server env (the
+browser only sends `"5"` or `"10"`). The webhook verifies Stripe's signature over the raw body, credits only paid USD
+sessions whose `metadata.credits_cents` is a known pack and does not exceed `amount_total`, and the database function is
+idempotent on the Checkout Session id, so Stripe's retries never double-credit.
+
+Local testing: put the same variables in `web/.env.local`, then forward webhooks with the free Stripe CLI:
+`stripe listen --forward-to localhost:3000/api/stripe/webhook` (it prints the `whsec_...` to use locally).
+
+Credits are tracked but **not yet deducted** by the orchestrator: usage is metered in `usage_ledger`, and
+balance enforcement is the next roadmap item.
 
 ---
 
@@ -330,14 +362,15 @@ npm run agent -- --allow-battery         # MacBooks pause on battery by default
 
 ```bash
 npm run typecheck
-npm test        # 67 tests: e2e (real orchestrator + mock agents), store contract on SQLite AND Postgres,
-                # RLS policies, key hashing, pricing, anti-spoofing math, CORS / proxy headers,
+npm test        # 80 tests: e2e (real orchestrator + mock agents), store contract on SQLite AND Postgres,
+                # RLS policies (incl. Stripe credit function), key hashing, pricing, Stripe webhook
+                # checks, anti-spoofing math, CORS / proxy headers,
                 # https→wss conversion, dashboard snippets, /health DB status, graceful shutdown
 npm run build   # all workspaces (tsc, orchestrator bundle → dist/index.mjs, next build)
 ```
 
-Postgres tests use [PGlite](https://pglite.dev), which is real Postgres compiled to WASM and runs in-process. They apply
-`supabase/migrations/001_init.sql` exactly as written, so you don't need a Supabase project or Docker to run them.
+Postgres tests use [PGlite](https://pglite.dev), which is real Postgres compiled to WASM and runs in-process. They apply every
+file in `supabase/migrations/` exactly as written, so you don't need a Supabase project or Docker to run them.
 
 ## What's implemented (Phases 1–3)
 
@@ -349,6 +382,7 @@ Postgres tests use [PGlite](https://pglite.dev), which is real Postgres compiled
 | Failover | First-token and stall timeouts. If a node disconnects or errors, the request moves to another node and continues from the text already delivered (up to 3 attempts). If the client disconnects, the job is cancelled on the node. |
 | Health | WebSocket pings, 10 s heartbeats, 35 s dead-node detection. Repeated failures put a node in cooldown, which ends automatically. Agents reconnect with backoff and jitter. On boot, the orchestrator cleans up state left by the previous run. Graceful SIGTERM drain. `/health` checks the DB. |
 | Verification | Nonce-echo benchmark. tok/s is measured by the orchestrator, not reported by the host. Bandwidth-ceiling spoof detection, which quarantines the node. Re-verification every 6 h and whenever the node's model list changes. |
+| Billing | Stripe Checkout prepaid packs ($5, $10). Signed webhook, idempotent `credit_user_from_stripe()`, balance in `credit_balances` (micro-cents). |
 | Ledger | `usage_ledger`: one row per node attempt, with buyer cost and host payout in micro-cents. The usage counts that hosts report are capped by what the orchestrator can bound, and both the reported and credited counts are stored. SQLite or Postgres. |
 | Host agent | Detects chip, RAM and GPU. Reads macOS idle time and battery state, and Windows idle time. Backends: Ollama, any OpenAI-compatible server (MLX, LM Studio, llama.cpp) and mock. Graceful drain on Ctrl+C. |
 

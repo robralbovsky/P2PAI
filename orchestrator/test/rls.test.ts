@@ -3,7 +3,7 @@
 import { after, before, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import type { PGlite } from "@electric-sql/pglite";
-import { asUser, createUsers, startPglite } from "./pglite";
+import { applyMigrations, asServiceRole, asUser, createUsers, startPglite } from "./pglite";
 
 const ALICE = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"; // host
 const BOB = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"; // buyer
@@ -116,11 +116,86 @@ describe("RLS policies (001_init.sql)", () => {
   it("anonymous users can read nothing", async () => {
     await db.exec("set role anon");
     try {
-      for (const t of ["profiles", "nodes", "api_keys", "join_tokens", "requests", "usage_ledger", "host_node_stats"]) {
+      for (const t of ["profiles", "nodes", "api_keys", "join_tokens", "requests", "usage_ledger", "host_node_stats", "credit_balances", "stripe_payments"]) {
         await assert.rejects(q(`select 1 from ${t}`), /permission denied/, t);
       }
     } finally {
       await db.exec("reset role");
     }
+  });
+});
+
+describe("Stripe credits (002_stripe_credits.sql)", () => {
+  let db: PGlite;
+  const q = (sql: string, params: unknown[] = []) => db.query<Record<string, unknown>>(sql, params);
+  const credit = (session: string, user: string, cents: number) =>
+    q("select public.credit_user_from_stripe($1, $2, $3) as ok", [session, user, cents]).then((r) => r.rows[0]!.ok);
+  const balance = async (user: string) =>
+    Number((await q("select balance_microcents from credit_balances where user_id = $1", [user])).rows[0]?.balance_microcents ?? 0);
+
+  before(async () => {
+    ({ db } = await startPglite());
+    await createUsers(db, [ALICE, BOB]);
+  });
+  after(() => db.close());
+
+  it("service role credits a paid session once, in micro-cents, and ignores replays", async () => {
+    await asServiceRole(db, async () => {
+      assert.equal(await credit("cs_test_1", BOB, 500), true);
+      assert.equal(await credit("cs_test_1", BOB, 500), false, "same session again (webhook retry)");
+      assert.equal(await credit("cs_test_2", BOB, 1000), true);
+    });
+    assert.equal(await balance(BOB), 1500 * 1_000_000); // $15.00 = 1.5e9 µ¢
+    assert.equal((await q("select count(*)::int as n from stripe_payments")).rows[0]!.n, 2);
+  });
+
+  it("concurrent duplicate deliveries credit once", async () => {
+    await asServiceRole(db, async () => {
+      const results = await Promise.all([credit("cs_test_race", ALICE, 500), credit("cs_test_race", ALICE, 500)]);
+      assert.deepEqual(results.sort(), [false, true]);
+    });
+    assert.equal(await balance(ALICE), 500 * 1_000_000);
+  });
+
+  it("rejects bad amounts without recording the payment", async () => {
+    await asServiceRole(db, async () => {
+      await assert.rejects(credit("cs_test_zero", BOB, 0), /out of range/);
+      await assert.rejects(credit("cs_test_huge", BOB, 10_000_000), /out of range/);
+    });
+    assert.equal((await q("select count(*)::int as n from stripe_payments where stripe_session_id like 'cs_test_%' and amount_cents <= 0")).rows[0]!.n, 0);
+  });
+
+  it("signed-in and anonymous users cannot call the credit function", async () => {
+    await asUser(db, BOB, async () => {
+      await assert.rejects(credit("cs_fake", BOB, 1000), /permission denied/);
+    });
+    await db.exec("set role anon");
+    try {
+      await assert.rejects(credit("cs_fake", BOB, 1000), /permission denied/);
+    } finally {
+      await db.exec("reset role");
+    }
+    assert.equal((await q("select count(*)::int as n from stripe_payments where stripe_session_id = 'cs_fake'")).rows[0]!.n, 0);
+  });
+
+  it("buyers read only their own balance and purchases, and cannot write either", async () => {
+    await asUser(db, BOB, async () => {
+      const bal = await q("select user_id, balance_microcents from credit_balances");
+      assert.deepEqual(bal.rows.map((r) => r.user_id), [BOB]);
+      const pays = await q("select stripe_session_id, amount_cents from stripe_payments order by stripe_session_id");
+      assert.deepEqual(pays.rows.map((r) => r.stripe_session_id), ["cs_test_1", "cs_test_2"]);
+      await assert.rejects(q("update credit_balances set balance_microcents = 1e15 where user_id = $1", [BOB]), /permission denied/);
+      await assert.rejects(q("insert into stripe_payments (stripe_session_id, user_id, amount_cents) values ('cs_x', $1, 99999)", [BOB]), /permission denied/);
+      await assert.rejects(q("insert into credit_balances (user_id, balance_microcents) values ($1, 1)", [BOB]), /permission denied/);
+    });
+    assert.equal(await balance(BOB), 1500 * 1_000_000);
+  });
+
+  it("migrations can be re-run without losing balances or reopening access", async () => {
+    await applyMigrations(db);
+    assert.equal(await balance(BOB), 1500 * 1_000_000);
+    await asUser(db, BOB, async () => {
+      await assert.rejects(credit("cs_fake_2", BOB, 1000), /permission denied/);
+    });
   });
 });
