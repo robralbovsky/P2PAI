@@ -9,7 +9,7 @@ import { toHttpUrl, toWsUrl } from "@p2pai/shared/urls";
 import { corsHeaders, parseCorsOrigins, proxyInfo } from "../src/api/http-util";
 import { SqliteStore } from "../src/db/sqlite";
 import { parseFoundingSlots } from "../../web/lib/founding";
-import { parseGridStatus } from "../../web/lib/grid";
+import { gridHeadline, parseGridResponse, parseGridStatus, unreachableGrid } from "../../web/lib/grid";
 import { curlUnix, curlWindowsCmd, hostSetupSteps, nodeSdk } from "../../web/lib/snippets";
 
 process.env.P2P_SKIP_DOTENV = "1";
@@ -137,7 +137,18 @@ describe("landing page", () => {
       { ok: true, status: "ok", uptimeSec: 5, db: { kind: "postgres", ok: true }, nodesOnline: 3, nodesVerified: 2, models: ["b", "a", "b"] },
       now,
     );
-    assert.deepEqual(ok, { reachable: true, ok: true, status: "ok", nodesOnline: 3, nodesVerified: 2, models: ["a", "b"], checkedAt: now.toISOString() });
+    // An orchestrator from before nodesAvailable existed: the count is unknown (null), not 0.
+    assert.deepEqual(ok, {
+      reachable: true,
+      ok: true,
+      status: "ok",
+      nodesOnline: 3,
+      nodesVerified: 2,
+      nodesAvailable: null,
+      models: ["a", "b"],
+      checkedAt: now.toISOString(),
+    });
+    assert.equal(parseGridStatus({ ok: true, nodesOnline: 3, nodesVerified: 2, nodesAvailable: 1, models: [] }, now).nodesAvailable, 1);
     // 503 body while the DB is down: reachable but not ok.
     const degraded = parseGridStatus({ ok: false, status: "db_unavailable", nodesOnline: 1, nodesVerified: 1, models: [] }, now);
     assert.equal(degraded.reachable, true);
@@ -145,6 +156,25 @@ describe("landing page", () => {
     for (const bad of [null, "<html>", { ok: "yes" }, { ok: true, nodesOnline: -1, nodesVerified: 0, models: [] }]) {
       assert.equal(parseGridStatus(bad, now).reachable, false);
     }
+    assert.equal(parseGridStatus({ ok: true, nodesOnline: 1, nodesVerified: 1, nodesAvailable: -2, models: [] }, now).reachable, false);
+  });
+
+  it("browser re-validates /api/grid and drops anything that is not a grid status", () => {
+    const now = new Date("2026-11-29T12:00:00Z");
+    const g = parseGridStatus({ ok: true, nodesOnline: 2, nodesVerified: 2, nodesAvailable: 1, models: ["m"] }, now);
+    assert.deepEqual(parseGridResponse(JSON.parse(JSON.stringify(g))), g, "round-trips through JSON");
+    assert.deepEqual(parseGridResponse({ ...g, secret: "x" }), g, "extra fields dropped");
+    for (const bad of [null, "<html>", { error: "unavailable" }, { ...g, nodesOnline: "2" }]) assert.equal(parseGridResponse(bad), null);
+  });
+
+  it("grid headline never shows counts during an outage or a bare zero when no host is online", () => {
+    const now = new Date("2026-11-29T12:00:00Z");
+    const up = (nodesOnline: number, ok = true) => parseGridStatus({ ok, nodesOnline, nodesVerified: nodesOnline, models: [] }, now);
+    assert.deepEqual(gridHeadline(null), { tone: "zinc", label: "Grid status unavailable", showCounts: false });
+    assert.deepEqual(gridHeadline(unreachableGrid(now)), { tone: "zinc", label: "Grid status unavailable", showCounts: false });
+    assert.deepEqual(gridHeadline(up(0)), { tone: "amber", label: "Grid online, waiting for hosts", showCounts: false });
+    assert.deepEqual(gridHeadline(up(4)), { tone: "emerald", label: "Grid online", showCounts: true });
+    assert.deepEqual(gridHeadline(up(4, false)), { tone: "amber", label: "Grid degraded", showCounts: true });
   });
 
   it("founding slots counter keeps only { slots, claimed } and survives bad bodies", () => {
@@ -201,6 +231,7 @@ describe("/health", () => {
     assert.equal(body.db.kind, "sqlite");
     assert.equal(body.db.ok, true);
     assert.equal(typeof body.db.latencyMs, "number");
+    assert.deepEqual([body.nodesOnline, body.nodesVerified, body.nodesAvailable], [0, 0, 0]);
   });
 
   it("returns 503 when the database is unreachable, without leaking the driver error", async () => {

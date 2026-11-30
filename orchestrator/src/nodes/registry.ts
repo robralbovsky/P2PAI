@@ -63,6 +63,11 @@ export class Registry extends EventEmitter {
     return [...this.sessions.values()].filter((s) => !s.closed);
   }
 
+  /** Connected nodes that could start a job right now (verified, idle, not in cooldown, a free slot). */
+  availableCount(now = Date.now()): number {
+    return this.online().filter((s) => s.canTakeWork(this.cfg.requireVerified, now)).length;
+  }
+
   /** Any connected (even busy/unverified) node advertising this model (on this route)? */
   hasModel(model: string, filter: RouteFilter = {}): boolean {
     return this.online().some((s) => !s.quarantined && !!s.model(model) && (!filter.trustedOnly || s.trusted));

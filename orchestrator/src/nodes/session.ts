@@ -58,8 +58,8 @@ export class NodeSession {
     return this.cooldownUntil > now;
   }
 
-  /** Can this node take a new job for `model` right now? */
-  isRoutable(model: string, requireVerified: boolean, now = Date.now()): boolean {
+  /** Could this node take a new job right now (for some model it serves)? Counted as "available" on /health. */
+  canTakeWork(requireVerified: boolean, now = Date.now()): boolean {
     return (
       !this.closed &&
       !this.quarantined &&
@@ -67,8 +67,13 @@ export class NodeSession {
       (this.verified || !requireVerified) &&
       this.availability.available &&
       this.activeJobs < this.maxConcurrency &&
-      !!this.model(model)
+      this.models.length > 0
     );
+  }
+
+  /** Can this node take a new job for `model` right now? */
+  isRoutable(model: string, requireVerified: boolean, now = Date.now()): boolean {
+    return this.canTakeWork(requireVerified, now) && !!this.model(model);
   }
 
   send(frame: OrchestratorFrame): boolean {

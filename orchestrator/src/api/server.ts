@@ -77,6 +77,7 @@ export function createHttpServer(deps: HttpDeps): HttpServer {
             db: { kind: store.kind, ...db },
             nodesOnline: online.length,
             nodesVerified: online.filter((s) => s.verified && !s.quarantined).length,
+            nodesAvailable: registry.availableCount(),
             models: registry.listModels().map((m) => m.id),
           },
           { "Cache-Control": "no-store" },

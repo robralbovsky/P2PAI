@@ -3,6 +3,7 @@
 // (enroll machines, watch them live, tokens served, earnings) with the same guide built in.
 import { HOST_CREDIT_BONUS, MIN_CASH_PAYOUT_MICROCENTS, formatUsd } from "@p2pai/shared/pricing";
 import { AutoRefresh, SubmitButton } from "@/components/client";
+import { GridStatusPill } from "@/components/grid-status";
 import { Badge, Card, Empty, Notice, SectionTitle, Stat, fmtInt, td, th, timeAgo } from "@/components/ui";
 import { AGENT_REPO_URL, HOST_CONTACT_URL, ORCHESTRATOR_WS_URL } from "@/lib/env";
 import { createClient, currentUser } from "@/lib/supabase/server";
@@ -76,6 +77,7 @@ function PublicHostPage() {
           Run a small open-source agent next to Ollama or another local model server, and sell inference from your Mac or GPU when you are
           not using it. Read what it does first; every answer below links the source file it describes.
         </p>
+        <GridStatusPill className="mt-4" />
         <ul className="mt-4 flex flex-wrap gap-2">
           {GLANCE.map((g) => (
             <li key={g}>
@@ -132,6 +134,7 @@ async function HostDashboard({ searchParams }: { searchParams: SearchParams }) {
       <div>
         <h1 className="text-2xl font-semibold tracking-tight">Host dashboard</h1>
         <p className="mt-1 text-sm text-zinc-500">Connect machines, watch them serve, track what you have earned. Refreshes every 10 s.</p>
+        <GridStatusPill className="mt-3" />
       </div>
 
       {error ? <Notice tone="red">Could not load your data: {error.message}. Has supabase/migrations/001_init.sql been applied?</Notice> : null}

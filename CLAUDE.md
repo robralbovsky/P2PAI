@@ -91,6 +91,9 @@ Read it before changing anything; update it when a decision changes.
     commands avoid `&&`, continuations and comments so they paste into bash, zsh, PowerShell 5.1 and cmd.
     `/host` is public: signed out it is the setup guide + security FAQ (`web/app/host/host-info.tsx`, every claim checked
     against the agent's code: update it when the agent or protocol changes); signed in it is the host dashboard.
+    Live network status (landing strip, `/host` pill, `components/grid-status.tsx`) comes from `/api/grid`, a CDN-cached (15 s)
+    proxy of `/health` (`nodesOnline`, `nodesVerified`, `nodesAvailable`, `models`), re-validated in the browser (`web/lib/grid.ts`).
+    Orchestrator down → "status unavailable" with no counts, never "0 nodes". Public `/api/*` proxies skip `proxy.ts` (no Set-Cookie).
 
 14. **Credits only go up through one function.** Stripe Checkout (`web/app/api/stripe/*`): the checkout route takes
     the user from the Supabase session and the Price from env (`STRIPE_PRICE_<pack>`: 5, 10, 25, 50, 100; a pack is offered only if its env var is set; the client sends only a pack id).

@@ -159,6 +159,12 @@ describe("p2pai end-to-end", () => {
     assert.ok(body.data.some((m: any) => m.id === "mock-echo" && m.object === "model"));
   });
 
+  it("/health counts the verified idle node as online and free, and lists its model", async () => {
+    const body: any = await (await fetch(`${base}/health`)).json();
+    assert.deepEqual([body.nodesOnline, body.nodesVerified, body.nodesAvailable], [1, 1, 1]);
+    assert.ok(body.models.includes("mock-echo"));
+  });
+
   it("serves the founding host count publicly, and nothing else about the hosts", async () => {
     const res = await fetch(`${base}/network/founding-hosts`);
     assert.equal(res.status, 200);

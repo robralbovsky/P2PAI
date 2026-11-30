@@ -1,14 +1,6 @@
 // Server-side reads of the orchestrator's public endpoints (no auth needed).
 import { ORCHESTRATOR_URL } from "./env";
 
-export interface Health {
-  ok: boolean;
-  uptimeSec: number;
-  nodesOnline: number;
-  nodesVerified: number;
-  models: string[];
-}
-
 export interface NetworkModel {
   id: string;
   p2p?: { hosts: number; available_hosts: number };
@@ -22,8 +14,6 @@ async function getJson<T>(path: string): Promise<T | null> {
     return null;
   }
 }
-
-export const getHealth = () => getJson<Health>("/health");
 
 export async function getModels(): Promise<NetworkModel[] | null> {
   const body = await getJson<{ data: NetworkModel[] }>("/v1/models");
