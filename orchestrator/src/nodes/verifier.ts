@@ -4,7 +4,7 @@
 //                    ceiling of the *claimed* chip = hardware claim is false → quarantine.
 // Passive checks: every real job's throughput is also checked against the ceiling.
 import { randomInt } from "node:crypto";
-import type { InferFrame } from "@p2pai/shared";
+import type { InferFrame, ModelInfo } from "@p2pai/shared";
 import type { NodeVerifiedEvent } from "../alerts";
 import type { Config } from "../config";
 import type { Store } from "../db/store";
@@ -22,6 +22,16 @@ const normalize = (s: string) => s.toUpperCase().replace(/[^A-Z0-9]/g, "");
 export function makeNonce(): string {
   const pick = () => Array.from({ length: 4 }, () => CODE_ALPHABET[randomInt(CODE_ALPHABET.length)]).join("");
   return `${pick()}-${pick()}`;
+}
+
+/**
+ * Smallest model with real weights (sizeBytes > 0): fastest to load, least disruptive to the host, and
+ * never an Ollama `:cloud` proxy (size 0, runs on ollama.com) while a local model exists. Unknown/zero
+ * sizes only as a last resort. Same rule as the agent's `doctor` (host-agent/src/doctor.ts).
+ */
+export function pickBenchmarkModel<M extends Pick<ModelInfo, "sizeBytes">>(models: readonly M[]): M | undefined {
+  const local = models.filter((m) => (m.sizeBytes ?? 0) > 0).sort((a, b) => a.sizeBytes! - b.sizeBytes!);
+  return local[0] ?? models[0];
 }
 
 export class Verifier {
@@ -70,8 +80,7 @@ export class Verifier {
   }
 
   async benchmark(s: NodeSession): Promise<void> {
-    // Smallest model: fastest to load, least disruptive to the host.
-    const model = [...s.models].sort((a, b) => (a.sizeBytes ?? 0) - (b.sizeBytes ?? 0))[0];
+    const model = pickBenchmarkModel(s.models);
     if (!model) return;
     if (!fitsInMemory(s.hardware, model)) {
       log.warn("model larger than claimed memory", { nodeId: s.id, model: model.id });

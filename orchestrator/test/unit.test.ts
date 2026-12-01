@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import type { HardwareInfo, ModelInfo } from "@p2pai/shared";
 import { ceilingTps, chipBandwidthGBps } from "../src/nodes/hardware-profiles";
 import { creditUsage } from "../src/util/tokens";
-import { makeNonce } from "../src/nodes/verifier";
+import { makeNonce, pickBenchmarkModel } from "../src/nodes/verifier";
 
 const mac = (chip: string, gpuCores: number | null = null): HardwareInfo => ({
   platform: "darwin",
@@ -67,4 +67,18 @@ it("nonces are unique and well-formed", () => {
   const a = makeNonce();
   assert.match(a, /^[A-Z2-9]{4}-[A-Z2-9]{4}$/);
   assert.notEqual(a, makeNonce());
+});
+
+describe("verifier benchmark model", () => {
+  const m = (id: string, sizeBytes: number | null): ModelInfo => ({ id, backend: "ollama", sizeBytes, quantization: null, moe: null });
+
+  it("picks the smallest model with real weights, skipping unknown and zero sizes (e.g. Ollama :cloud proxies)", () => {
+    const models = [m("big", 9e9), m("gpt-oss:120b-cloud", 0), m("small", 2e9), m("unknown", null)];
+    assert.equal(pickBenchmarkModel(models)?.id, "small");
+  });
+
+  it("falls back to an unsized model only when no sized model exists", () => {
+    assert.equal(pickBenchmarkModel([m("glm-4.6:cloud", 0), m("unknown", null)])?.id, "glm-4.6:cloud");
+    assert.equal(pickBenchmarkModel([]), undefined);
+  });
 });
