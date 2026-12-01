@@ -110,6 +110,8 @@ export const config = {
   batchMaxRequests: num("P2P_BATCH_MAX_REQUESTS", 10_000),
   batchConcurrency: num("P2P_BATCH_CONCURRENCY", 2),
   batchRetentionMs: num("P2P_BATCH_RETENTION_MS", 7 * 24 * 60 * 60 * 1000),
+  /** Discord webhook for operator alerts (new verified host, founding slot claimed, grid empty/recovered). Unset = off. */
+  discordWebhookUrl: env("P2P_DISCORD_WEBHOOK_URL") || undefined,
   logLevel: env("P2P_LOG_LEVEL", "info")!,
 };
 

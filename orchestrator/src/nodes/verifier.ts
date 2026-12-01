@@ -5,6 +5,7 @@
 // Passive checks: every real job's throughput is also checked against the ceiling.
 import { randomInt } from "node:crypto";
 import type { InferFrame } from "@p2pai/shared";
+import type { NodeVerifiedEvent } from "../alerts";
 import type { Config } from "../config";
 import type { Store } from "../db/store";
 import { measuredTps, runAttempt, describeOutcome } from "../inference/attempt";
@@ -148,6 +149,7 @@ export class Verifier {
     if (passed && tps !== null && !(await this.checkThroughput(s, model.id, tps))) return;
 
     if (passed) {
+      const wasVerified = s.verified; // from the DB on reconnect, so a known host coming back is not "new"
       s.benchFailures = 0;
       s.verified = true;
       s.nextBenchAt = Date.now() + this.cfg.rebenchIntervalMs;
@@ -155,6 +157,10 @@ export class Verifier {
       await this.store.setNodeVerified(s.id, true);
       await this.store.addNodeEvent(s.id, "bench_passed", { model: model.id, tps, ttftMs, ceiling });
       log.info("node verified", { nodeId: s.id, model: model.id, tps: tps?.toFixed(1) ?? null, ttftMs, ceilingTps: ceiling?.toFixed(0) ?? null });
+      if (!wasVerified) {
+        const event: NodeVerifiedEvent = { nodeId: s.id, name: s.name, hardware: s.hardware, models: s.models, model: model.id, tps };
+        this.registry.emit("verified", event);
+      }
     } else {
       s.benchFailures++;
       s.verified = false;

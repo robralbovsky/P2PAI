@@ -3,6 +3,7 @@
 // credit: 402 at zero, starter credit is never paid out, a buyer's own machine serves them for free.
 import { type ChildProcess, spawn } from "node:child_process";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { type Server, createServer as createHttpServer } from "node:http";
 import { createServer } from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -23,6 +24,10 @@ let hostJoin = "";
 const procs: ChildProcess[] = [];
 const logs = new Map<string, string>();
 let base = "";
+/** Stand-in Discord webhook: every embed title the orchestrator posts. */
+const webhookTitles: string[] = [];
+const webhookBodies: any[] = [];
+let webhook: Server | undefined;
 
 async function freePort(): Promise<number> {
   return new Promise((resolve, reject) => {
@@ -123,7 +128,20 @@ describe("p2pai end-to-end", () => {
   before(async () => {
     const port = await freePort();
     base = `http://127.0.0.1:${port}`;
+    webhook = createHttpServer((req, res) => {
+      let body = "";
+      req.on("data", (d) => (body += d));
+      req.on("end", () => {
+        const json = JSON.parse(body);
+        webhookBodies.push(json);
+        webhookTitles.push(json.embeds[0].title);
+        res.writeHead(204).end();
+      });
+    });
+    await new Promise<void>((r) => webhook!.listen(0, "127.0.0.1", r));
+    const webhookPort = (webhook.address() as { port: number }).port;
     start("orchestrator", path.join(root, "orchestrator"), ["src/index.ts"], {
+      P2P_DISCORD_WEBHOOK_URL: `http://127.0.0.1:${webhookPort}/api/webhooks/1/e2e`,
       P2P_PORT: String(port),
       P2P_HOST: "127.0.0.1",
       P2P_DB_PATH: DB_PATH,
@@ -144,6 +162,7 @@ describe("p2pai end-to-end", () => {
 
   after(() => {
     for (const p of procs) p.kill();
+    webhook?.close();
     try {
       rmSync(tmp, { recursive: true, force: true });
     } catch {
@@ -171,6 +190,16 @@ describe("p2pai end-to-end", () => {
     assert.match(res.headers.get("cache-control") ?? "", /max-age=30/);
     const body: any = await res.json();
     assert.deepEqual(body, { slots: 15, claimed: 1 }, "node-a's owner holds the only slot so far");
+  });
+
+  it("posts Discord alerts for the newly verified host and the founding slot it claimed", async () => {
+    await waitFor("two webhook posts", async () => webhookTitles.length >= 2);
+    assert.deepEqual(webhookTitles.slice(0, 2), ["Host verified and online", "Founding host slot claimed"]);
+    const host = webhookBodies[0].embeds[0];
+    assert.equal(host.fields.find((f: any) => f.name === "Name").value, "`node-a`");
+    assert.match(host.fields.find((f: any) => f.name === "Benchmark").value, /tok\/s on `mock-echo`/);
+    assert.equal(webhookBodies[1].embeds[0].description, "**1 / 15** founding slots claimed, 14 left.");
+    assert.deepEqual(webhookBodies[0].allowed_mentions, { parse: [] });
   });
 
   it("rejects missing and invalid API keys with OpenAI error shape", async () => {

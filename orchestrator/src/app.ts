@@ -5,8 +5,10 @@ import type { Config } from "./config";
 import { createStore } from "./db";
 import { SqliteStore } from "./db/sqlite";
 import type { Store } from "./db/store";
+import { createNotifier, startAlerts } from "./alerts";
 import { AdminApi } from "./api/admin";
 import { BatchApi } from "./api/batches";
+import { foundingSlotsReader } from "./api/founding";
 import { OpenAiApi } from "./api/openai";
 import { createHttpServer } from "./api/server";
 import { BatchRunner } from "./inference/batch-runner";
@@ -69,6 +71,9 @@ export async function startOrchestrator(cfg: Config, store: Store = createStore(
     store,
     cfg,
   });
+  // Uncached reader: the public counter caches 60 s, but an alert must see the claim the moment it happens.
+  const alerts = startAlerts(createNotifier({ webhookUrl: cfg.discordWebhookUrl }), registry, foundingSlotsReader(store, { ttlMs: 0 }));
+  await alerts.ready; // founding baseline before any node can verify, so a restart announces nothing
   verifier.start();
   batchRunner.start();
   // A host becoming idle may unblock batch work, so look right away instead of on the next tick.
@@ -102,6 +107,7 @@ export async function startOrchestrator(cfg: Config, store: Store = createStore(
   const stop = () =>
     (stopping ??= (async () => {
       server.state.draining = true;
+      alerts.stop(); // before registry.stop(): closing every host socket is not a "grid empty" outage
       verifier.stop();
       await batchRunner.stop(); // in-flight batch lines are aborted and run again after the restart
       const closed = new Promise<void>((r) => server.close(() => r())); // stop accepting connections

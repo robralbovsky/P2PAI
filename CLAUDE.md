@@ -144,6 +144,16 @@ Read it before changing anything; update it when a decision changes.
     shared or any served orchestrator module references it. Settlements are not recorded yet, so settle by `--since/--until`
     period, never the same period twice.
 
+18. **Operator alerts are optional, fire-and-forget and rate-limited** (`orchestrator/src/alerts.ts`, `P2P_DISCORD_WEBHOOK_URL`).
+    Unset = no timers, no queries. `send()` never throws or awaits the network (5 s fetch timeout, failures only logged), the
+    same alert key is sent once per window (10 min; a node's "verified" once per 24 h), and the channel gets at most 10
+    messages a minute. Triggers: the verifier emits `verified` on the registry when a node passes a benchmark while unverified
+    (a known host reconnecting keeps its DB flag, so it is not announced); the founding count is re-read uncached after each
+    such event and announced when it rises above the baseline read at boot (the count comes from `api/founding.ts`, still the
+    only served reader of the founding list); "grid empty" needs `nodesAvailable` to go from > 0 to 0 and stay there 60 s
+    (one busy host is not an outage), and "recovered" is sent only after an announced outage. Host-supplied text is shown in
+    inline code with mentions disabled. Alerts stop before host sockets close on shutdown.
+
 ### Request lifecycle
 1. Buyer sends `POST /v1/chat/completions` with `Authorization: Bearer <api key>` (stored as SHA-256). A `:trusted`
    suffix restricts routing to vetted nodes. Unknown model → 404; balance ≤ 0 → 402 `insufficient_quota`.
@@ -246,6 +256,7 @@ from `.env` are seeded as secrets of the user `local-dev`.
 | `P2P_BATCH_MAX_FILE_BYTES` / `P2P_BATCH_MAX_REQUESTS` | `5242880` / `10000` | Batch API input limits |
 | `P2P_BATCH_CONCURRENCY` | `2` | Batches worked on at once (one line at a time each) |
 | `P2P_BATCH_RETENTION_MS` | `604800000` | Batches and batch files are deleted after 7 days (free-tier DB size) |
+| `P2P_DISCORD_WEBHOOK_URL` | — | Operator alerts to Discord (`orchestrator/src/alerts.ts`): host verified, founding slot claimed, grid empty / recovered. Unset = off. Secret |
 | `SUPABASE_SERVICE_ROLE_KEY` | — | Web (server-only): used only by the Stripe webhook to call `credit_user_from_stripe()` |
 
 ## 5. Roadmap
