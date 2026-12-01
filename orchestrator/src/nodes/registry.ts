@@ -7,6 +7,7 @@ import {
   AgentFrame,
   type HelloFrame,
   PROTOCOL_VERSION,
+  WS_CLOSE,
   parseFrame,
 } from "@p2pai/shared";
 import type { Config } from "../config";
@@ -207,7 +208,7 @@ export class Registry extends EventEmitter {
     let session: NodeSession | null = null;
     let helloPending = true;
     const helloTimer = setTimeout(() => {
-      if (helloPending) ws.close(4001, "hello timeout");
+      if (helloPending) ws.close(WS_CLOSE.HELLO_TIMEOUT, "hello timeout");
     }, HELLO_TIMEOUT_MS);
 
     ws.on("message", (raw) => {
@@ -305,7 +306,7 @@ export class Registry extends EventEmitter {
   private async onHello(ws: WebSocket, hello: HelloFrame, ip?: string): Promise<NodeSession | null> {
     const reject = (reason: string, fatal: boolean) => {
       ws.send(JSON.stringify({ type: "rejected", reason, fatal }));
-      ws.close(4003, reason.slice(0, 120));
+      ws.close(WS_CLOSE.REJECTED, reason.slice(0, 120));
       log.warn("node rejected", { reason, ip });
       return null;
     };
@@ -320,7 +321,7 @@ export class Registry extends EventEmitter {
     if (existing) {
       log.info("node reconnected; replacing old session", { nodeId: auth.nodeId });
       this.sessions.delete(auth.nodeId); // so the old socket's close handler is a no-op
-      existing.close("replaced by new connection");
+      existing.close("replaced by new connection", WS_CLOSE.REPLACED);
       await this.store.addNodeEvent(auth.nodeId, "replaced");
     }
 
@@ -359,8 +360,8 @@ export class Registry extends EventEmitter {
     return s;
   }
 
-  private async onSessionClosed(s: NodeSession, reason: string) {
-    s.close(reason);
+  private async onSessionClosed(s: NodeSession, reason: string, code: number = WS_CLOSE.HEARTBEAT_TIMEOUT) {
+    s.close(reason, code);
     if (this.sessions.get(s.id) !== s) return; // already replaced by a newer session
     this.sessions.delete(s.id);
     log.info("node disconnected", { nodeId: s.id, reason });

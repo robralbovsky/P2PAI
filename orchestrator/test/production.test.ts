@@ -4,13 +4,13 @@ import { after, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import type { IncomingMessage } from "node:http";
 import WebSocket from "ws";
-import { HOST_WS_PATH, PROTOCOL_VERSION } from "@p2pai/shared";
+import { HOST_WS_PATH, PROTOCOL_VERSION, WS_CLOSE } from "@p2pai/shared";
 import { toHttpUrl, toWsUrl } from "@p2pai/shared/urls";
 import { corsHeaders, parseCorsOrigins, proxyInfo } from "../src/api/http-util";
 import { SqliteStore } from "../src/db/sqlite";
 import { parseFoundingSlots } from "../../web/lib/founding";
 import { gridHeadline, parseGridResponse, parseGridStatus, unreachableGrid } from "../../web/lib/grid";
-import { curlUnix, curlWindowsCmd, hostSetupSteps, nodeSdk } from "../../web/lib/snippets";
+import { curlUnix, curlWindowsCmd, hostBackgroundCommands, hostSetupSteps, nodeSdk } from "../../web/lib/snippets";
 
 process.env.P2P_SKIP_DOTENV = "1";
 const { config } = await import("../src/config");
@@ -99,6 +99,26 @@ describe("dashboard snippets", () => {
       // No `&&` (Windows PowerShell 5.1), continuations (\ ^ `), comments (#) or redirect-like <>.
       assert.doesNotMatch(cmd, /&&|[\\^`#<>]/);
     }
+  });
+
+  it("background-run commands reuse the saved identity and the same agent args", () => {
+    const wsUrl = toWsUrl(base);
+    const cmd = hostBackgroundCommands(wsUrl);
+    const connectArgs = hostSetupSteps("https://github.com/x/y.git", wsUrl, "jt-p2p-abc").connect.replace(/^npm /, "").replace(/ --join-token \S+$/, "");
+    for (const [name, c] of Object.entries(cmd)) {
+      assert.doesNotMatch(c, /join-token|jt-p2p/, `${name} must not embed a join token`);
+    }
+    // Every start command runs the agent exactly like step 4, minus the token.
+    assert.ok(cmd.macNohup.includes(`npm ${connectArgs} > ~/.p2pai/agent.log`));
+    assert.ok(cmd.winMinimized.includes(`-ArgumentList "${connectArgs}"`));
+    assert.ok(cmd.winTask.includes(`-Argument "${connectArgs}"`));
+    const plistArgs = [...cmd.macLaunchd.matchAll(/<string>([^<]*)<\/string>/g)].map((m) => m[1]);
+    assert.ok(plistArgs.join(" ").includes(`$(command -v npm) ${connectArgs}`));
+    // No automatic restart: an exit means "don't run" (duplicate node, exit 3), and a restart would resume the fight.
+    assert.doesNotMatch(cmd.macLaunchd, /KeepAlive/);
+    assert.doesNotMatch(cmd.winTask, /RestartCount|RestartInterval/);
+    // Stopping the nohup copy kills its whole process group, not just caffeinate.
+    assert.equal(cmd.macNohupStop, "kill -- -$(cat ~/.p2pai/agent.pid)");
   });
 
   it("unix curl keeps https:// and single-quoted JSON", () => {
@@ -261,6 +281,44 @@ describe("/health", () => {
     } finally {
       store.ping = orig;
     }
+  });
+});
+
+describe("duplicate node connections", () => {
+  it("closes the older socket with WS_CLOSE.REPLACED (4000), the code the agent's duplicate guard acts on", async () => {
+    const hello = (auth: Record<string, string>) =>
+      JSON.stringify({
+        type: "hello",
+        protocolVersion: PROTOCOL_VERSION,
+        agentVersion: "test",
+        name: "dup-test",
+        auth,
+        joinToken: null,
+        hardware: { platform: "linux", arch: "arm64", cpuModel: "test", chip: null, cpuCores: 4, gpuCores: null, totalMemBytes: 8e9, gpus: [] },
+        models: [],
+        maxConcurrency: 1,
+        availability: { available: true, reason: null, idleSeconds: null, onBattery: null },
+      });
+    const connect = async (auth: Record<string, string>) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${app.port}${HOST_WS_PATH}`);
+      const welcome = new Promise<any>((resolve, reject) => {
+        ws.once("message", (raw) => resolve(JSON.parse(raw.toString())));
+        ws.on("error", reject);
+      });
+      await new Promise((r) => ws.once("open", r));
+      ws.send(hello(auth));
+      return { ws, welcome: await welcome };
+    };
+    const first = await connect({ joinToken: JOIN });
+    assert.equal(first.welcome.type, "welcome");
+    const firstClosed = new Promise<number>((r) => first.ws.on("close", (code) => r(code)));
+    const second = await connect({ nodeId: first.welcome.nodeId, nodeSecret: first.welcome.nodeSecret });
+    assert.equal(second.welcome.nodeId, first.welcome.nodeId);
+    assert.equal(await firstClosed, WS_CLOSE.REPLACED);
+    assert.equal(WS_CLOSE.REPLACED, 4000);
+    const secondClosed = new Promise((r) => second.ws.on("close", r));
+    second.ws.close();
+    await secondClosed;
   });
 });
 

@@ -5,6 +5,17 @@ import { z } from "zod";
 export const PROTOCOL_VERSION = 1;
 export const HOST_WS_PATH = "/ws/host";
 
+/**
+ * Application close codes the orchestrator sends on host sockets. The agent acts on REPLACED: it means
+ * another process logged in with this node's identity, so reconnecting would only kick that one off.
+ */
+export const WS_CLOSE = {
+  REPLACED: 4000,
+  HELLO_TIMEOUT: 4001,
+  REJECTED: 4003,
+  HEARTBEAT_TIMEOUT: 4008,
+} as const;
+
 // ── Shared building blocks ──────────────────────────────────────────────────
 
 export const BackendKind = z.enum(["ollama", "openai-compat", "mock"]);

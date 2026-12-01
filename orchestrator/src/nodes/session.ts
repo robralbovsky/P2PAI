@@ -113,7 +113,7 @@ export class NodeSession {
   }
 
   /** Tear down: fail every in-flight job over to the dispatcher. Idempotent. */
-  close(reason: string, code = 4000) {
+  close(reason: string, code: number) {
     if (this.closed) return;
     this.closed = true;
     const pending = [...this.jobs.values()];

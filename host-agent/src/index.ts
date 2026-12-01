@@ -51,6 +51,9 @@ Options:
   --mock-crash-trigger <s> mock backend: exit after 5 tokens when the prompt contains <s> (failover testing)
   --json                   doctor: print one machine-readable JSON report instead of text
   -h, --help
+
+Exit codes: 0 ok, 1 doctor found a problem, 2 bad options or no identity/join token,
+            3 another copy of this node is already connected (only one agent per identity file).
 `;
 
 const { values, positionals } = parseArgs({

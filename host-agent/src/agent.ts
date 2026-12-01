@@ -8,6 +8,7 @@ import {
   type ModelInfo,
   OrchestratorFrame,
   PROTOCOL_VERSION,
+  WS_CLOSE,
   type AgentFrame,
   parseFrame,
 } from "@p2pai/shared";
@@ -29,6 +30,12 @@ export interface AgentOptions {
   idlePolicy: IdlePolicy;
   identityFile: string;
   hardware: HardwareInfo;
+  /** Called instead of reconnecting when the agent must give up (another copy of this node is running). */
+  onFatal?: (exitCode: number) => void;
+  /** Wait before reconnecting after being replaced by another copy of this node. */
+  duplicateBackoffMs?: number;
+  /** Consecutive "replaced" closes before the agent gives up and exits. */
+  maxDuplicateStrikes?: number;
 }
 
 const AVAILABILITY_POLL_MS = 15_000;
@@ -42,6 +49,18 @@ const FATAL_BACKOFF_MS = 5 * 60_000;
  */
 export const WS_PING_INTERVAL_MS = 20_000;
 export const WS_DEAD_AFTER_MS = 50_000;
+/**
+ * Two processes with the same identity file (two terminals, or a terminal plus a background service)
+ * replace each other on every connect. Reconnecting fast would make them fight forever, each kick
+ * failing the other's jobs over. Instead: back off sharply, and the copy replaced 3 times in a row exits,
+ * so the other one keeps the slot. A connection that lasted DUPLICATE_STABLE_MS before being replaced
+ * counts as a fresh first strike (a one-off, not a fight).
+ */
+export const DUPLICATE_BACKOFF_MS = 15_000;
+export const MAX_DUPLICATE_STRIKES = 3;
+export const DUPLICATE_STABLE_MS = 10 * 60_000;
+/** Process exit code when another copy of this node is already connected. */
+export const DUPLICATE_EXIT_CODE = 3;
 
 export class HostAgent {
   private ws: WebSocket | null = null;
@@ -58,6 +77,8 @@ export class HostAgent {
   private reconnectTimer: NodeJS.Timeout | undefined;
   private keepaliveTimer: NodeJS.Timeout | undefined;
   private backendHealthy: boolean | null = null;
+  private duplicateStrikes = 0;
+  private connectedAt = 0;
 
   constructor(private readonly opts: AgentOptions) {}
 
@@ -75,13 +96,17 @@ export class HostAgent {
     this.sendStatus();
     const deadline = Date.now() + timeoutMs;
     while (this.jobs.size && Date.now() < deadline) await new Promise((r) => setTimeout(r, 250));
+    this.halt();
+    this.ws?.close(1000, "agent stopped");
+  }
+
+  private halt() {
     this.stopped = true;
     for (const t of this.timers) clearInterval(t);
     clearInterval(this.statusTimer);
     clearTimeout(this.reconnectTimer);
     clearInterval(this.keepaliveTimer);
     for (const c of this.jobs.values()) c.abort();
-    this.ws?.close(1000, "agent stopped");
   }
 
   // ── Local state ──
@@ -191,6 +216,7 @@ export class HostAgent {
             log.info("enrolled; identity saved", { nodeId: frame.nodeId, file: this.opts.identityFile });
           }
           this.backoffMs = 1000;
+          this.connectedAt = Date.now();
           log.info("connected to orchestrator", { nodeId: frame.nodeId, models: this.models.map((m) => m.id) });
           clearInterval(this.statusTimer);
           this.statusTimer = setInterval(() => this.sendStatus(), frame.heartbeatIntervalMs);
@@ -211,12 +237,37 @@ export class HostAgent {
 
     ws.on("close", (code, reason) => {
       if (this.ws !== ws) return;
+      const nodeId = this.nodeId ?? identity?.nodeId;
+      const upMs = this.connectedAt ? Date.now() - this.connectedAt : 0;
+      this.connectedAt = 0;
       this.nodeId = null;
       clearInterval(this.statusTimer);
       clearInterval(this.keepaliveTimer);
       // The orchestrator has already failed these over; stop burning compute on them.
       for (const c of this.jobs.values()) c.abort();
       if (this.stopped) return;
+      if (code === WS_CLOSE.REPLACED) {
+        if (upMs >= DUPLICATE_STABLE_MS) this.duplicateStrikes = 0;
+        this.duplicateStrikes++;
+        const max = this.opts.maxDuplicateStrikes ?? MAX_DUPLICATE_STRIKES;
+        const ctx = {
+          nodeId,
+          identityFile: this.opts.identityFile,
+          strike: `${this.duplicateStrikes}/${max}`,
+          hint: "only one copy of the agent may run per node: close the other terminal, or stop the background copy (launchd / Task Scheduler / nohup / screen)",
+        };
+        if (this.duplicateStrikes >= max) {
+          log.error("another copy of this node is connected to the orchestrator; exiting so the two don't keep replacing each other", ctx);
+          this.halt();
+          (this.opts.onFatal ?? ((c) => process.exit(c)))(DUPLICATE_EXIT_CODE);
+          return;
+        }
+        const delay = this.opts.duplicateBackoffMs ?? DUPLICATE_BACKOFF_MS;
+        log.warn("replaced by another copy of this node (same identity); backing off before reconnecting", { ...ctx, inMs: delay });
+        this.reconnectTimer = setTimeout(() => this.connect(), delay);
+        return;
+      }
+      this.duplicateStrikes = 0;
       // 1012 = orchestrator restarting (systemd), 1001 = going away: come back fast, it'll be up in seconds.
       if (code === 1012 || code === 1001) this.backoffMs = Math.min(this.backoffMs, 2000);
       const delay = this.nextBackoffOverride ?? this.backoffMs * (0.7 + Math.random() * 0.6);

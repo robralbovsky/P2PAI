@@ -75,7 +75,10 @@ Read it before changing anything; update it when a decision changes.
 11. **Self-healing by default.** Agents reconnect with exponential backoff + jitter; heartbeats and
    WS pings detect dead hosts in <35 s; repeated failures put a node in timed cooldown (auto-recovers);
    on boot the orchestrator marks stale state offline/aborted; benchmarks re-run on a schedule and
-   when a node's model list changes.
+   when a node's model list changes. Close codes are shared (`WS_CLOSE` in `shared/src/protocol.ts`); `4000` means only
+   "replaced by a newer connection with this node's identity". An agent replaced 3 times in a row (15 s backoff between,
+   reset by any other close or a 10-min stable connection) logs that another copy is running and exits with code 3, so two
+   terminals (or a terminal plus launchd/Task Scheduler) never fight; background launchers must not auto-restart on exit.
 12. **Production = one bundled file behind a local tunnel.** `npm run build -w orchestrator` bundles the
     orchestrator + `@p2pai/shared` with esbuild into `orchestrator/dist/index.mjs` (npm deps external), run
     by systemd with plain `node` (`deploy/p2pai-orchestrator.service`). It binds `127.0.0.1`; cloudflared on the
@@ -88,7 +91,9 @@ Read it before changing anything; update it when a decision changes.
 13. **Orchestrator URL has one canonical form per audience** (`@p2pai/shared/urls`): buyers get `https://`
     (`toHttpUrl`), agents get `wss://` (`toWsUrl`). The web derives both from `NEXT_PUBLIC_ORCHESTRATOR_URL`;
     the agent accepts either. Dashboard snippets are pure functions in `web/lib/snippets.ts` (unit-tested); host setup
-    commands avoid `&&`, continuations and comments so they paste into bash, zsh, PowerShell 5.1 and cmd.
+    commands avoid `&&`, continuations and comments so they paste into bash, zsh, PowerShell 5.1 and cmd. The collapsible
+    "Keep it running in the background" commands (`hostBackgroundCommands`: nohup / launchd on macOS, minimized window / Task
+    Scheduler on Windows) are per-shell, carry no join token (they reuse the saved identity) and never auto-restart.
     `/host` is public: signed out it is the setup guide + security FAQ (`web/app/host/host-info.tsx`, every claim checked
     against the agent's code: update it when the agent or protocol changes); signed in it is the host dashboard.
     Live network status (landing strip, `/host` pill, `components/grid-status.tsx`) comes from `/api/grid`, a CDN-cached (15 s)

@@ -7,7 +7,7 @@ import type { ReactNode } from "react";
 import { FOUNDING_HOST_SLOTS, HOST_CREDIT_BONUS, HOST_PAYOUT_SHARE, MIN_CASH_PAYOUT_MICROCENTS, formatUsd } from "@p2pai/shared/pricing";
 import { CodeBlock } from "@/components/client";
 import { Card, SectionTitle } from "@/components/ui";
-import { hostSetupSteps } from "@/lib/snippets";
+import { hostBackgroundCommands, hostSetupSteps } from "@/lib/snippets";
 import { FoundingSlotsMeter } from "./founding-slots";
 
 const HOST_PCT = Math.round(HOST_PAYOUT_SHARE * 100);
@@ -49,8 +49,10 @@ const REQUIREMENTS: { label: string; value: ReactNode }[] = [
     label: "GPU",
     value: (
       <>
-        Apple Silicon M1–M5 is the primary target. NVIDIA GPUs are detected via <C>nvidia-smi</C>. Anything else your model server can
-        run (AMD via Ollama's ROCm build, even CPU-only) works too, as long as it passes verification.
+        Apple Silicon Macs (M1, M2, M3, M4 and newer) work out of the box with Ollama, which runs models on the Mac&apos;s GPU and unified
+        memory with no extra setup; the agent reports the chip and GPU core count. NVIDIA GPUs work the same way and are detected via{" "}
+        <C>nvidia-smi</C>. Anything else your model server can run (AMD via Ollama&apos;s ROCm build, even CPU-only) works too, as long as
+        it passes verification.
       </>
     ),
   },
@@ -148,13 +150,76 @@ export function SetupGuide({ repoUrl, wsUrl, tokenSlot }: { repoUrl: string; wsU
               )}
               <p className="text-xs text-zinc-500">
                 Add <C>--require-idle 5</C> to serve only after 5 minutes without keyboard/mouse input, <C>--models a,b</C> to limit which
-                models you sell, <C>--name</C> to replace the hostname shown to the network. Stop with Ctrl+C.
+                models you sell, <C>--name</C> to replace the hostname shown to the network. Stop with Ctrl+C. To stay online after closing
+                the terminal, see <a href="#background" className="text-zinc-300 underline decoration-zinc-700 hover:text-zinc-100">Keep it running in the background</a> below.
               </p>
             </Step>
           </ol>
         </Card>
       </div>
+      <BackgroundRun wsUrl={wsUrl} />
     </section>
+  );
+}
+
+function Labeled({ label, code }: { label: ReactNode; code: string }) {
+  return (
+    <div className="space-y-1.5">
+      <p className="text-xs text-zinc-400">{label}</p>
+      <CodeBlock code={code} />
+    </div>
+  );
+}
+
+/** Collapsed by default: most hosts try it in a terminal first. Commands: `hostBackgroundCommands` (unit-tested). */
+function BackgroundRun({ wsUrl }: { wsUrl: string }) {
+  const cmd = hostBackgroundCommands(wsUrl);
+  return (
+    <details id="background" className="group mt-4 scroll-mt-20 rounded-xl border border-zinc-800 bg-zinc-900/50">
+      <summary className="flex cursor-pointer list-none items-center justify-between gap-3 p-5 text-sm font-medium text-zinc-100 [&::-webkit-details-marker]:hidden">
+        <span>
+          Keep it running in the background
+          <span className="ml-2 font-normal text-zinc-500">stay online after you close the terminal (macOS and Windows)</span>
+        </span>
+        <span aria-hidden className="text-zinc-500 transition-transform group-open:rotate-90">
+          ›
+        </span>
+      </summary>
+      <div className="space-y-5 border-t border-zinc-800 p-5">
+        <p className="text-xs text-zinc-500">
+          Run step 4 once so the machine is enrolled, stop it with Ctrl+C, then run one of these from the <C>p2pai</C> folder. They reuse
+          the saved identity in <C>~/.p2pai/identity.json</C>, so no join token is stored anywhere. Run only one copy per machine: if two
+          copies connect as the same node, one of them exits after about a minute with &quot;another copy of this node is connected&quot;.
+          Neither option restarts the agent if it exits; it already reconnects by itself after network drops.
+        </p>
+        <div className="grid gap-6 lg:grid-cols-2">
+          <div className="min-w-0 space-y-4">
+            <h3 className="text-xs font-medium uppercase tracking-wider text-zinc-500">macOS (Terminal, zsh)</h3>
+            <Labeled label="Quick: keeps running after you close Terminal, until you log out or restart. Log in ~/.p2pai/agent.log." code={cmd.macNohup} />
+            <Labeled label="Stop it:" code={cmd.macNohupStop} />
+            <Labeled label="Start at every login (launchd user agent, no admin needed):" code={cmd.macLaunchd} />
+            <Labeled label="Stop and remove the login agent:" code={cmd.macLaunchdStop} />
+            <p className="text-xs text-zinc-500">
+              <C>caffeinate -is</C> keeps the Mac from idle-sleeping while the agent runs (the display can still turn off). Closing a
+              MacBook lid still puts it to sleep, which takes the node offline until it wakes.
+            </p>
+          </div>
+          <div className="min-w-0 space-y-4">
+            <h3 className="text-xs font-medium uppercase tracking-wider text-zinc-500">Windows (PowerShell)</h3>
+            <Labeled
+              label="Quick: runs in its own minimized window, which stays open after you close this one. Close that window (or Ctrl+C in it) to stop."
+              code={cmd.winMinimized}
+            />
+            <Labeled label="Start at every logon (Task Scheduler, runs as you):" code={cmd.winTask} />
+            <Labeled label="Remove the task (close the agent's window to stop the running copy):" code={cmd.winTaskRemove} />
+            <p className="text-xs text-zinc-500">
+              If <C>Register-ScheduledTask</C> says access is denied, run the same lines in a PowerShell opened with &quot;Run as
+              administrator&quot;; the task still runs as your user. To keep a plugged-in PC from sleeping: <C>powercfg /change standby-timeout-ac 0</C>.
+            </p>
+          </div>
+        </div>
+      </div>
+    </details>
   );
 }
 
@@ -279,7 +344,8 @@ export function SecurityFaq({ repoUrl, wsUrl }: { repoUrl: string; wsUrl: string
       a: (
         <p>
           Ctrl+C stops new jobs, lets running ones finish (up to 30 s) and disconnects. Nothing is installed system-wide: no service, no
-          auto-start. To remove it, delete the cloned folder and <C>~/.p2pai</C>. Revoking a join token blocks new enrollments only; an
+          auto-start, unless you set up one of the background options above (remove those with the commands listed there). To remove it,
+          delete the cloned folder and <C>~/.p2pai</C>. Revoking a join token blocks new enrollments only; an
           enrolled machine keeps reconnecting with its saved secret until you stop the agent or delete <C>~/.p2pai/identity.json</C>.
         </p>
       ),

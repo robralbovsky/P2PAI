@@ -92,3 +92,70 @@ export function hostSetupSteps(repoUrl: string, wsUrl: string, joinToken: string
     connect: `npm run agent -- --backend ollama --orchestrator ${wsUrl} --join-token ${joinToken}`,
   };
 }
+
+export interface HostBackgroundCommands {
+  /** macOS, quick: survives closing the terminal, not a reboot. */
+  macNohup: string;
+  macNohupStop: string;
+  /** macOS, auto-start at login: a per-user launchd agent. */
+  macLaunchd: string;
+  macLaunchdStop: string;
+  /** Windows PowerShell, quick: a minimized window that outlives the terminal you ran it from. */
+  winMinimized: string;
+  /** Windows PowerShell, auto-start at logon: a Task Scheduler task running as you. */
+  winTask: string;
+  winTaskRemove: string;
+}
+
+/**
+ * Keep the agent online after the terminal closes. Run from the cloned p2pai folder, after step 4 has
+ * enrolled the machine once: these reuse the saved identity (~/.p2pai/identity.json), so no join token
+ * ends up in a plist, task or shell history. Unlike `hostSetupSteps` these are per-shell (zsh on macOS,
+ * PowerShell on Windows), which is why the page shows them under their own OS heading.
+ *
+ * Neither launchd nor the task restarts the agent when it exits: it already reconnects by itself after
+ * network errors, and it exits only when it must not run (no identity, or another copy of the node is
+ * connected: exit code 3), where an automatic restart would start the fight again.
+ */
+export function hostBackgroundCommands(wsUrl: string): HostBackgroundCommands {
+  const args = ["run", "agent", "--", "--backend", "ollama", "--orchestrator", wsUrl];
+  const label = "com.p2pai.agent";
+  const plist = `~/Library/LaunchAgents/${label}.plist`;
+  // caffeinate -is: no idle sleep while the agent runs (the display may still sleep); closing a lid still sleeps.
+  const programArgs = ["/usr/bin/caffeinate", "-is", "$(command -v npm)", ...args].map((a) => `    <string>${a}</string>`).join("\n");
+  return {
+    macNohup: [`nohup caffeinate -is npm ${args.join(" ")} > ~/.p2pai/agent.log 2>&1 &`, "echo $! > ~/.p2pai/agent.pid"].join("\n"),
+    // The pid is the background job's process group (caffeinate → npm → node): kill all of it, not just caffeinate.
+    macNohupStop: "kill -- -$(cat ~/.p2pai/agent.pid)",
+    macLaunchd: `cat > ${plist} <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>${label}</string>
+  <key>WorkingDirectory</key><string>$PWD</string>
+  <key>ProgramArguments</key>
+  <array>
+${programArgs}
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict><key>PATH</key><string>$PATH</string></dict>
+  <key>RunAtLoad</key><true/>
+  <key>StandardOutPath</key><string>$HOME/.p2pai/agent.log</string>
+  <key>StandardErrorPath</key><string>$HOME/.p2pai/agent.log</string>
+</dict>
+</plist>
+EOF
+launchctl bootstrap gui/$(id -u) ${plist}`,
+    macLaunchdStop: [`launchctl bootout gui/$(id -u)/${label}`, `rm ${plist}`].join("\n"),
+    winMinimized: `Start-Process npm.cmd -WindowStyle Minimized -WorkingDirectory $PWD -ArgumentList "${args.join(" ")}"`,
+    winTask: [
+      `$action = New-ScheduledTaskAction -Execute (Get-Command npm.cmd).Source -Argument "${args.join(" ")}" -WorkingDirectory $PWD`,
+      "$trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME",
+      "$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero)",
+      `Register-ScheduledTask -TaskName "p2pai agent" -Action $action -Trigger $trigger -Settings $settings`,
+      `Start-ScheduledTask -TaskName "p2pai agent"`,
+    ].join("\n"),
+    winTaskRemove: `Unregister-ScheduledTask -TaskName "p2pai agent" -Confirm:$false`,
+  };
+}
