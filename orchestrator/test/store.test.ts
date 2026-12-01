@@ -160,6 +160,8 @@ function contract(name: string, setup: () => Promise<{ store: Store; fund: Fund;
       );
       assert.equal(await store.getBatchFileContent("file-in"), "line1\n");
       assert.equal(await store.getBatchFile("nope"), null);
+      assert.equal(await store.batchStorageBytes(U2), 6, "inputs and (still empty) result files");
+      assert.equal(await store.batchStorageBytes(U1), 0);
 
       const expiresAt = new Date(Date.now() + 86_400_000).toISOString();
       await store.createBatch({
@@ -179,6 +181,8 @@ function contract(name: string, setup: () => Promise<{ store: Store; fund: Fund;
       assert.equal(await store.getBatchFileContent("file-out"), '{"a":1}\n{"c":3}\n');
       assert.equal(await store.getBatchFileContent("file-err"), '{"b":2}\n');
       assert.equal((await store.getBatchFile("file-out"))!.bytes, 16);
+      assert.equal(await store.batchStorageBytes(U2), 6 + 16 + 8, "appended results count toward the cap");
+      assert.equal(typeof (await store.batchStorageBytes(U2)), "number", "not a bigint from Postgres");
 
       assert.equal(await store.setBatchStatus("batch_1", "cancelled", { onlyFrom: ["cancelling"] }), false, "guarded transition");
       assert.equal(await store.setBatchStatus("batch_1", "failed", { errors: [{ code: "x", message: "y", line: 3 }], errorFileId: null, onlyFrom: ["in_progress"] }), true);
@@ -194,6 +198,7 @@ function contract(name: string, setup: () => Promise<{ store: Store; fund: Fund;
       assert.equal(await store.purgeBatchData(new Date(Date.now() - 60_000).toISOString()), 0, "nothing old yet");
       assert.equal(await store.purgeBatchData(new Date(Date.now() + 60_000).toISOString()), 3, "the batch and its two files");
       assert.equal(await store.getBatch("batch_1"), null);
+      assert.equal(await store.batchStorageBytes(U2), 0, "purged files free the space");
     });
 
     it("adds a debit to the API key's spend and stores its limit", async () => {

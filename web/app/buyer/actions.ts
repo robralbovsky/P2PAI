@@ -26,11 +26,28 @@ export async function createApiKey(_: CreateKeyState, form: FormData): Promise<C
   return { key: k.raw, label };
 }
 
-export async function revokeApiKey(form: FormData) {
+export interface RevokeKeyState {
+  error?: string;
+}
+
+/**
+ * Revoke one of the signed-in user's keys (RLS limits the update to their own). Permanent: migration 008 refuses
+ * to clear revoked_at. The orchestrator looks keys up on every request, so it stops working at once.
+ */
+export async function revokeApiKey(_: RevokeKeyState, form: FormData): Promise<RevokeKeyState> {
   const { supabase } = await requireUser("/buyer");
   const id = String(form.get("id") ?? "");
-  if (id) await supabase.from("api_keys").update({ revoked_at: new Date().toISOString() }).eq("id", id);
+  if (!id) return { error: "Missing key." };
+  const { data, error } = await supabase
+    .from("api_keys")
+    .update({ revoked_at: new Date().toISOString() })
+    .eq("id", id)
+    .is("revoked_at", null)
+    .select("id");
+  if (error) return { error: `Could not revoke the key: ${error.message}` };
+  if (!data?.length) return { error: "This key was not found or is already revoked. Refresh the page." };
   revalidatePath("/buyer");
+  return {};
 }
 
 export interface SpendLimitState {

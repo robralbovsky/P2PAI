@@ -38,6 +38,9 @@ export default async function RootLayout({ children }: { children: React.ReactNo
               <Link href="/buyer" className="hover:text-zinc-100">
                 API
               </Link>
+              <Link href="/docs" className="hover:text-zinc-100">
+                Docs
+              </Link>
             </nav>
             <div className="ml-auto flex items-center gap-3 text-sm">
               {user ? (

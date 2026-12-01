@@ -18,7 +18,10 @@ import type { Registry } from "../nodes/registry";
 import { hashSecret } from "@p2pai/shared/keys";
 import { RateLimiter } from "../inference/spend-guard";
 import { newId } from "../util/ids";
-import { HttpError, bearer, readJson, sendError, sendJson } from "./http-util";
+import { HttpError, bearer, errorBody, readJson, sendError, sendJson } from "./http-util";
+
+/** SSE comments / JSON whitespace keep Cloudflare, OpenRouter and other proxies from timing out a quiet response. */
+const KEEPALIVE_MS = 15_000;
 
 const ContentPart = z.object({ type: z.string(), text: z.string().optional() });
 const ChatMessageIn = z.object({
@@ -44,6 +47,9 @@ const ChatRequest = z.object({
   tools: opt(z.array(z.unknown())),
   functions: opt(z.array(z.unknown())),
   response_format: opt(z.object({ type: z.string() })),
+  // Accepted so a null/false default from SDK wrappers passes; asking for logprobs is refused in parseChatBody.
+  logprobs: opt(z.boolean()),
+  top_logprobs: opt(z.number()),
   user: opt(z.string()),
 });
 type ChatRequest = z.infer<typeof ChatRequest>;
@@ -74,15 +80,21 @@ export function parseChatBody(raw: unknown): { body: ChatRequest; messages: Wire
   const parsed = ChatRequest.safeParse(raw);
   if (!parsed.success) {
     const issue = parsed.error.issues[0];
-    throw new HttpError(400, `Invalid request: ${issue ? `${issue.path.join(".") || "body"}: ${issue.message}` : "bad body"}`);
+    const param = issue?.path.join(".") || null;
+    throw new HttpError(400, `Invalid request: ${issue ? `${param ?? "body"}: ${issue.message}` : "bad body"}`, "invalid_request_error", null, { param });
   }
   const body = parsed.data;
-  if ((body.n ?? 1) !== 1) throw new HttpError(400, "Only n=1 is supported", "invalid_request_error", "unsupported_feature");
+  if ((body.n ?? 1) !== 1) throw new HttpError(400, "Only n=1 is supported", "invalid_request_error", "unsupported_feature", { param: "n" });
   if (body.tools?.length || body.functions?.length) {
-    throw new HttpError(400, "Tool/function calling is not supported yet", "invalid_request_error", "unsupported_feature");
+    throw new HttpError(400, "Tool/function calling is not supported yet", "invalid_request_error", "unsupported_feature", { param: body.tools?.length ? "tools" : "functions" });
   }
   if (body.response_format && body.response_format.type !== "text") {
-    throw new HttpError(400, `response_format '${body.response_format.type}' is not supported yet`, "invalid_request_error", "unsupported_feature");
+    throw new HttpError(400, `response_format '${body.response_format.type}' is not supported yet`, "invalid_request_error", "unsupported_feature", { param: "response_format" });
+  }
+  // Hosts return no token probabilities, so asking for them must fail loudly instead of returning logprobs: null.
+  if (body.logprobs === true) throw new HttpError(400, "logprobs is not supported yet", "invalid_request_error", "unsupported_feature", { param: "logprobs" });
+  if (body.top_logprobs != null) {
+    throw new HttpError(400, "top_logprobs is not supported yet", "invalid_request_error", "unsupported_feature", { param: "top_logprobs" });
   }
   return { body, messages: normalizeMessages(body.messages) };
 }
@@ -132,6 +144,19 @@ export class OpenAiApi {
     return key;
   }
 
+  /**
+   * Per-key requests per minute, shared by every POST of the API (chat completions, file uploads, batch creation),
+   * so one key gets P2P_RATE_LIMIT_RPM in total. Throws a 429 with Retry-After.
+   */
+  checkRate(keyId: string) {
+    const waitMs = this.limiter.take(keyId);
+    if (waitMs <= 0) return;
+    const sec = Math.ceil(waitMs / 1000);
+    throw new HttpError(429, `Rate limit reached for this API key (${this.cfg.rateLimitRpm} requests per minute). Retry after ${sec} s.`, "requests", "rate_limit_exceeded", {
+      retryAfterSec: sec,
+    });
+  }
+
   models(res: ServerResponse) {
     const data = [];
     for (const m of this.registry.listModels()) {
@@ -176,7 +201,7 @@ export class OpenAiApi {
       if (prepared.body.stream === true) throw new HttpError(400, "stream is not supported in batch requests", "invalid_request_error", "unsupported_feature");
     } catch (err) {
       if (!(err instanceof HttpError)) throw err;
-      return { kind: "done", statusCode: err.status, requestId: "", body: { error: { message: err.message, type: err.type, param: null, code: err.code } } };
+      return { kind: "done", statusCode: err.status, requestId: "", body: errorBody(err.message, err.type, err.code, err.extra.param ?? null) };
     }
     const { body, messages } = prepared;
     const route = parseModelRoute(body.model);
@@ -207,13 +232,7 @@ export class OpenAiApi {
       completion_tokens: result.usage.completionTokens,
       total_tokens: result.usage.promptTokens + result.usage.completionTokens,
     };
-    await this.store.finishRequest(id, {
-      status: result.status,
-      attempts: result.attempts,
-      usage: result.usage,
-      costMicrocents: result.costMicrocents,
-      error: result.error?.message ?? null,
-    });
+    await this.persist(id, result);
     log.info("batch request finished", { requestId: id, model: body.model, status: result.status, costMicrocents: result.costMicrocents });
     // Shutdown aborts in-flight lines; they run again after the restart instead of being reported as failed.
     if (result.status === "client_closed") return { kind: "retry_later" };
@@ -221,7 +240,7 @@ export class OpenAiApi {
     if (result.attempts === 0 && (result.error?.code === "no_capacity" || result.error?.code === "model_not_found")) return { kind: "retry_later" };
     if (result.error) {
       const e = result.error;
-      return { kind: "done", statusCode: e.httpStatus, requestId: id, body: { error: { message: e.message, type: e.type, param: null, code: e.code } } };
+      return { kind: "done", statusCode: e.httpStatus, requestId: id, body: errorBody(e.message, e.type, e.code) };
     }
     return {
       kind: "done",
@@ -239,13 +258,32 @@ export class OpenAiApi {
     };
   }
 
+  /**
+   * Save the finished request's totals. Called after the response is written: the buyer has their answer (and
+   * was charged) by then, so a database hiccup here is logged, never turned into an error for the client.
+   */
+  private async persist(id: string, result: Pick<CompletionResult, "status" | "attempts" | "usage" | "costMicrocents" | "error">) {
+    try {
+      await this.store.finishRequest(id, {
+        status: result.status,
+        attempts: result.attempts,
+        usage: result.usage,
+        costMicrocents: result.costMicrocents,
+        error: result.error?.message ?? null,
+      });
+    } catch (err) {
+      log.error("could not save the finished request", {
+        requestId: id,
+        status: result.status,
+        costMicrocents: result.costMicrocents,
+        err: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
   async chatCompletions(req: IncomingMessage, res: ServerResponse) {
     const key = await this.authenticate(req);
-    const waitMs = this.limiter.take(key.id);
-    if (waitMs > 0) {
-      res.setHeader("Retry-After", String(Math.ceil(waitMs / 1000)));
-      throw new HttpError(429, `Rate limit reached for this API key (${this.cfg.rateLimitRpm} requests per minute). Retry after ${Math.ceil(waitMs / 1000)} s.`, "requests", "rate_limit_exceeded");
-    }
+    this.checkRate(key.id);
     const { body, messages } = parseChatBody(await readJson(req, this.cfg.maxBodyBytes));
     const stream = body.stream === true;
     const includeUsage = body.stream_options?.include_usage === true;
@@ -262,6 +300,17 @@ export class OpenAiApi {
     await this.store.createRequest({ id, apiKeyId: key.id, userId: key.userId, model, stream });
 
     let keepalive: NodeJS.Timeout | undefined;
+    let commitTimer: NodeJS.Timeout | undefined;
+    // Non-streaming: a request still running after nonStreamKeepaliveMs commits to status 200 and sends
+    // whitespace until the JSON body is ready (see config). Errors after that arrive as an error body.
+    if (!stream) {
+      commitTimer = setTimeout(() => {
+        if (res.headersSent || res.destroyed) return;
+        res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no" });
+        res.write("\n");
+        keepalive = setInterval(() => res.write("\n"), KEEPALIVE_MS);
+      }, this.cfg.nonStreamKeepaliveMs);
+    }
     const chunk = (delta: Record<string, unknown>, finishReason: string | null, extra: Record<string, unknown> = {}) =>
       `data: ${JSON.stringify({
         id,
@@ -299,7 +348,7 @@ export class OpenAiApi {
             res.flushHeaders();
             res.write(chunk({ role: "assistant", content: "" }, null));
             // SSE comments keep proxies/OpenRouter from timing out during cold model loads.
-            keepalive = setInterval(() => res.write(": keepalive\n\n"), 15_000);
+            keepalive = setInterval(() => res.write(": keepalive\n\n"), KEEPALIVE_MS);
           },
           onDelta: (text) => {
             if (stream) res.write(chunk({ content: text }, null));
@@ -307,7 +356,22 @@ export class OpenAiApi {
         },
         abort.signal,
       );
+    } catch (err) {
+      // The dispatcher only throws when the database fails mid-request. Before any byte was sent, server.ts
+      // answers a plain 500; after, end the response in the format the client is parsing so it never hangs.
+      log.error("request failed inside the dispatcher", { requestId: id, err: err instanceof Error ? err.stack : String(err) });
+      const failed = { status: "failed" as const, attempts: 0, usage: { promptTokens: 0, completionTokens: 0 }, costMicrocents: 0, error: null };
+      if (!res.headersSent) {
+        await this.persist(id, failed);
+        throw err;
+      }
+      const failure = errorBody("Internal error while finishing this request. Retry it.", "server_error", "internal_error");
+      if (stream) res.end(`data: ${JSON.stringify(failure)}\n\ndata: [DONE]\n\n`);
+      else res.end(JSON.stringify(failure));
+      await this.persist(id, failed);
+      return;
     } finally {
+      clearTimeout(commitTimer);
       clearInterval(keepalive);
     }
 
@@ -316,13 +380,44 @@ export class OpenAiApi {
       completion_tokens: result.usage.completionTokens,
       total_tokens: result.usage.promptTokens + result.usage.completionTokens,
     };
-    await this.store.finishRequest(id, {
-      status: result.status,
-      attempts: result.attempts,
-      usage: result.usage,
-      costMicrocents: result.costMicrocents,
-      error: result.error?.message ?? null,
-    });
+    const e = result.error;
+
+    if (result.status === "client_closed") {
+      res.end();
+    } else if (!stream) {
+      const payload = e
+        ? errorBody(e.message, e.type, e.code)
+        : {
+            id,
+            object: "chat.completion",
+            created,
+            model,
+            system_fingerprint: null,
+            choices: [{ index: 0, message: { role: "assistant", content: result.text }, logprobs: null, finish_reason: result.finishReason }],
+            usage,
+          };
+      if (res.headersSent) res.end(JSON.stringify(payload)); // committed by the keepalive: status is already 200
+      else if (e) sendError(res, e.httpStatus, e.message, e.type, e.code, { retryAfterSec: e.retryAfterSec });
+      else sendJson(res, 200, payload);
+    } else if (!res.headersSent) {
+      // Failed before any node was assigned: a normal HTTP error is still possible.
+      const fail = e ?? { httpStatus: 500, message: "unknown error", type: "server_error", code: null, retryAfterSec: undefined };
+      sendError(res, fail.httpStatus, fail.message, fail.type, fail.code, { retryAfterSec: fail.retryAfterSec });
+    } else {
+      if (e) {
+        // Mid-stream failure after all failover attempts: OpenAI/OpenRouter-style error event.
+        res.write(`data: ${JSON.stringify(errorBody(e.message, e.type, e.code))}\n\n`);
+      } else if (includeUsage) {
+        res.write(chunk({}, result.finishReason));
+        res.write(`data: ${JSON.stringify({ id, object: "chat.completion.chunk", created, model, system_fingerprint: null, choices: [], usage })}\n\n`);
+      } else {
+        // Usage on the final chunk too: harmless for OpenAI clients, useful for aggregators.
+        res.write(chunk({}, result.finishReason, { usage }));
+      }
+      res.end("data: [DONE]\n\n");
+    }
+
+    await this.persist(id, result);
     log.info("request finished", {
       requestId: id,
       model,
@@ -332,41 +427,5 @@ export class OpenAiApi {
       usage,
       costMicrocents: result.costMicrocents,
     });
-
-    if (result.status === "client_closed") {
-      res.end();
-      return;
-    }
-
-    if (!stream) {
-      if (result.error) return sendError(res, result.error.httpStatus, result.error.message, result.error.type, result.error.code);
-      return sendJson(res, 200, {
-        id,
-        object: "chat.completion",
-        created,
-        model,
-        system_fingerprint: null,
-        choices: [{ index: 0, message: { role: "assistant", content: result.text }, logprobs: null, finish_reason: result.finishReason }],
-        usage,
-      });
-    }
-
-    if (!res.headersSent) {
-      // Failed before any node was assigned: a normal HTTP error is still possible.
-      const e = result.error ?? { httpStatus: 500, message: "unknown error", type: "server_error", code: null };
-      return sendError(res, e.httpStatus, e.message, e.type, e.code);
-    }
-    if (result.error) {
-      // Mid-stream failure after all failover attempts: OpenAI/OpenRouter-style error event.
-      res.write(`data: ${JSON.stringify({ error: { message: result.error.message, type: result.error.type, code: result.error.code } })}\n\n`);
-    } else if (includeUsage) {
-      res.write(chunk({}, result.finishReason));
-      res.write(`data: ${JSON.stringify({ id, object: "chat.completion.chunk", created, model, system_fingerprint: null, choices: [], usage })}\n\n`);
-    } else {
-      // Usage on the final chunk too: harmless for OpenAI clients, useful for aggregators.
-      res.write(chunk({}, result.finishReason, { usage }));
-    }
-    res.write("data: [DONE]\n\n");
-    res.end();
   }
 }

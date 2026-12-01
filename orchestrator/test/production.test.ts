@@ -6,11 +6,12 @@ import type { IncomingMessage } from "node:http";
 import WebSocket from "ws";
 import { HOST_WS_PATH, PROTOCOL_VERSION, WS_CLOSE } from "@p2pai/shared";
 import { toHttpUrl, toWsUrl } from "@p2pai/shared/urls";
-import { corsHeaders, parseCorsOrigins, proxyInfo } from "../src/api/http-util";
+import { corsHeaders, isPublicApiPath, parseCorsOrigins, proxyInfo } from "../src/api/http-util";
 import { SqliteStore } from "../src/db/sqlite";
 import { parseFoundingSlots } from "../../web/lib/founding";
+import { safeNextPath } from "../../web/lib/safe-next";
 import { gridHeadline, parseGridResponse, parseGridStatus, unreachableGrid } from "../../web/lib/grid";
-import { curlUnix, curlWindowsCmd, hostBackgroundCommands, hostSetupSteps, nodeSdk } from "../../web/lib/snippets";
+import { curlUnix, curlWindowsCmd, hostBackgroundCommands, hostSetupSteps, nodeSdk, pythonSdk, pythonSdkNonStream } from "../../web/lib/snippets";
 
 process.env.P2P_SKIP_DOTENV = "1";
 const { config } = await import("../src/config");
@@ -42,6 +43,31 @@ describe("CORS", () => {
     assert.equal(corsHeaders("https://evil.example", allowed)["Access-Control-Allow-Origin"], undefined);
     assert.equal(corsHeaders(undefined, allowed)["Access-Control-Allow-Origin"], undefined);
     assert.equal(corsHeaders("https://p2pai.vercel.app.evil.example", allowed)["Access-Control-Allow-Origin"], undefined);
+  });
+
+  it("the OpenAI-compatible API (/v1/*) is open to every origin whatever the allow-list says", () => {
+    const h = corsHeaders("https://someones-app.example", ["https://p2pai.vercel.app"], true);
+    assert.equal(h["Access-Control-Allow-Origin"], "*");
+    assert.match(h["Access-Control-Allow-Headers"]!, /^Authorization, Content-Type, \*$/, "Authorization named: '*' never covers it");
+    assert.equal(h["Access-Control-Expose-Headers"], "Retry-After");
+    assert.equal(h.Vary, undefined);
+    assert.deepEqual(["/v1", "/v1/models", "/v1/chat/completions", "/v1/files/x/content"].map(isPublicApiPath), [true, true, true, true]);
+    assert.deepEqual(["/", "/health", "/admin/nodes", "/v10/x", "/network/founding-hosts"].map(isPublicApiPath), [false, false, false, false, false]);
+  });
+});
+
+describe("sign-in redirects (web/lib/safe-next.ts)", () => {
+  it("keeps same-site paths, with their query", () => {
+    assert.equal(safeNextPath("/buyer"), "/buyer");
+    assert.equal(safeNextPath("/host?tab=nodes#setup"), "/host?tab=nodes#setup");
+    assert.equal(safeNextPath("/%5Cevil.com"), "/%5Cevil.com", "an encoded backslash is just a path");
+  });
+
+  it("refuses anything that could leave the site", () => {
+    for (const bad of ["//evil.com", "/\\evil.com", "/\\/evil.com", "\\\\evil.com", "/\t/evil.com", "/\n/evil.com", "https://evil.com", "evil.com", "", null, undefined, 42, ["/buyer"]]) {
+      assert.equal(safeNextPath(bad), "/host", JSON.stringify(bad));
+    }
+    assert.equal(safeNextPath("//evil.com", "/buyer"), "/buyer", "custom fallback");
   });
 });
 
@@ -149,6 +175,16 @@ describe("landing page", () => {
     assert.match(s, /baseURL: "https:\/\/api\.vramgrid\.com\/v1"/);
     assert.match(s, /model: "llama3\.2:3b"/);
     assert.match(s, /stream: true/);
+  });
+
+  it("every SDK and curl snippet sets the given base URL with /v1 and the given model", () => {
+    const base = "https://api.vramgrid.com";
+    for (const make of [pythonSdk, pythonSdkNonStream, nodeSdk, curlUnix, curlWindowsCmd]) {
+      const s = make(base, "qwen3.5:4b");
+      assert.ok(s.includes(`${base}/v1`), make.name);
+      assert.ok(s.includes("qwen3.5:4b"), make.name);
+    }
+    assert.doesNotMatch(pythonSdkNonStream(base, "m"), /stream=True/);
   });
 
   it("grid status keeps only public /health fields and survives bad bodies", () => {
@@ -319,6 +355,46 @@ describe("duplicate node connections", () => {
     const secondClosed = new Promise((r) => second.ws.on("close", r));
     second.ws.close();
     await secondClosed;
+  });
+});
+
+describe("model catalog", () => {
+  it("does not list a model whose only host has not passed its benchmark yet", async () => {
+    const ws = new WebSocket(`ws://127.0.0.1:${app.port}${HOST_WS_PATH}`);
+    const welcome = new Promise<any>((resolve, reject) => {
+      ws.once("message", (raw) => resolve(JSON.parse(raw.toString())));
+      ws.on("error", reject);
+    });
+    await new Promise((r) => ws.once("open", r));
+    ws.send(
+      JSON.stringify({
+        type: "hello",
+        protocolVersion: PROTOCOL_VERSION,
+        agentVersion: "test",
+        name: "unverified-test",
+        auth: { joinToken: JOIN },
+        joinToken: null,
+        hardware: { platform: "linux", arch: "arm64", cpuModel: "test", chip: null, cpuCores: 4, gpuCores: null, totalMemBytes: 8e9, gpus: [] },
+        models: [{ id: "brand-new-model", backend: "mock", sizeBytes: null, quantization: null, moe: null }],
+        maxConcurrency: 1,
+        availability: { available: true, reason: null, idleSeconds: null, onBattery: null },
+      }),
+    );
+    assert.equal((await welcome).type, "welcome");
+    try {
+      // The node never answers its benchmark, so it stays unverified for the whole test.
+      const models = (await (await fetch(`${base}/v1/models`)).json()) as any;
+      assert.equal(models.object, "list");
+      assert.ok(!models.data.some((m: any) => m.id === "brand-new-model"), "buyers would only get a 503 after queueing");
+      const health = (await (await fetch(`${base}/health`)).json()) as any;
+      assert.ok(health.nodesOnline >= 1);
+      assert.equal(health.nodesVerified, 0);
+      assert.ok(!health.models.includes("brand-new-model"));
+    } finally {
+      const closed = new Promise((r) => ws.on("close", r));
+      ws.close();
+      await closed;
+    }
   });
 });
 

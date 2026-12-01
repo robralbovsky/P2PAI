@@ -297,7 +297,8 @@ export function SecurityFaq({ repoUrl, wsUrl }: { repoUrl: string; wsUrl: string
             </li>
             <li>
               <b className="font-medium text-zinc-300">Job results:</b> generated text, token counts, and error messages, which can include
-              up to 500 characters of your model server&apos;s error response.
+              up to 500 characters of your model server&apos;s error response. Error text stays with the operator: buyers only ever see a
+              generic message.
             </li>
           </ul>
           <p>
@@ -306,7 +307,7 @@ export function SecurityFaq({ repoUrl, wsUrl }: { repoUrl: string; wsUrl: string
           </p>
         </>
       ),
-      src: ["shared/src/protocol.ts", "host-agent/src/hardware.ts", "host-agent/src/identity.ts", "host-agent/package.json"],
+      src: ["shared/src/protocol.ts", "host-agent/src/hardware.ts", "host-agent/src/identity.ts", "host-agent/package.json", "orchestrator/src/inference/attempt.ts"],
     },
     {
       q: "Will it get in the way while I use the machine?",
@@ -391,7 +392,8 @@ export function FoundingHostBeta({ signedIn, contactUrl }: { signedIn: boolean; 
           <h3 className="text-xs font-medium uppercase tracking-wider text-zinc-500">Where things stand</h3>
           <p>
             The network is early and buyer demand is still ramping up, so a new machine can sit idle for stretches. You earn only when paid
-            buyer traffic is routed to you; verification runs and buyers&apos; free starter credit pay nothing.
+            buyer traffic is routed to you; verification runs and buyers&apos; free starter credit pay nothing. Buyers aren&apos;t charged for
+            requests that end in an error, so those pay no host either, and a job that times out before its first token earns nothing.
           </p>
           <p>
             Standard split: {HOST_PCT}% of what buyers pay goes to the host, {FEE_PCT}% to the platform. Cash payouts (Stripe Connect,{" "}

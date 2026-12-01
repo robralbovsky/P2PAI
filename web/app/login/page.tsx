@@ -2,12 +2,14 @@ import Link from "next/link";
 import { STARTER_CREDIT_MICROCENTS, formatUsd } from "@p2pai/shared/pricing";
 import { Notice } from "@/components/ui";
 import { SUPABASE_CONFIGURED } from "@/lib/env";
+import { safeNextPath } from "@/lib/safe-next";
 import { AuthForm } from "./auth-form";
 
 export const metadata = { title: "Sign in · VRAMGrid" };
 
 export default async function LoginPage({ searchParams }: { searchParams: Promise<{ next?: string; error?: string; mode?: string }> }) {
-  const { next = "/host", error, mode } = await searchParams;
+  const { next: rawNext, error, mode } = await searchParams;
+  const next = safeNextPath(rawNext);
   return (
     <div className="mx-auto max-w-sm py-10">
       <h1 className="text-2xl font-semibold tracking-tight">{mode === "signup" ? "Create your account" : "Sign in"}</h1>

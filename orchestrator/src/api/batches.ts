@@ -131,11 +131,21 @@ async function readBody(req: IncomingMessage, maxBytes: number): Promise<Buffer>
 
 const notFound = (what: string) => new HttpError(404, `No such ${what}`, "invalid_request_error", "not_found");
 
+const mb = (bytes: number) => `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+/** Per-account cap on stored batch files (P2P_BATCH_MAX_STORAGE_BYTES): keeps the free-tier database inside its size. */
+export const storageFull = (cap: number, used: number) =>
+  new HttpError(
+    400,
+    `Batch file storage for this account is full (${mb(used)} of ${mb(cap)}). Delete files you no longer need (DELETE /v1/files/{id}); old files are also removed automatically.`,
+    "invalid_request_error",
+    "storage_limit_exceeded",
+  );
+
 export class BatchApi {
   constructor(
     private readonly store: Store,
     private readonly openai: OpenAiApi,
-    private readonly cfg: Pick<Config, "batchMaxFileBytes" | "batchMaxRequests" | "batchRetentionMs">,
+    private readonly cfg: Pick<Config, "batchMaxFileBytes" | "batchMaxRequests" | "batchRetentionMs" | "batchMaxStorageBytes">,
     /** Called after a batch is created so the runner starts without waiting for its next tick. */
     private readonly onCreated: () => void = () => {},
   ) {}
@@ -146,9 +156,11 @@ export class BatchApi {
     if (parts[0] !== "v1" || (parts[1] !== "files" && parts[1] !== "batches") || parts.length > 4) return false;
     const method = req.method ?? "GET";
     const key = await this.openai.authenticate(req);
+    // Uploads and batch creation write to the database: same per-key budget as chat completions.
+    if (method === "POST") this.openai.checkRate(key.id);
     const [, kind, id, action] = parts;
     if (draining && method === "POST" && !action) {
-      throw new HttpError(503, "Orchestrator is restarting, retry in a few seconds", "server_error", "service_unavailable");
+      throw new HttpError(503, "Orchestrator is restarting, retry in a few seconds", "server_error", "service_unavailable", { retryAfterSec: 5 });
     }
 
     if (kind === "files") {
@@ -200,6 +212,9 @@ export class BatchApi {
   private async upload(req: IncomingMessage, res: ServerResponse, userId: string) {
     const type = req.headers["content-type"] ?? "";
     if (!/^multipart\/form-data/i.test(type)) throw new HttpError(400, "Upload with multipart/form-data (fields: purpose, file)");
+    // Checked before reading the body, so a full account costs us nothing to refuse; again once the size is known.
+    const used = await this.store.batchStorageBytes(userId);
+    if (used >= this.cfg.batchMaxStorageBytes) throw storageFull(this.cfg.batchMaxStorageBytes, used);
     const raw = await readBody(req, this.cfg.batchMaxFileBytes + 64 * 1024); // + multipart framing
     let form: FormData;
     try {
@@ -212,6 +227,7 @@ export class BatchApi {
     if (purpose !== "batch") throw new HttpError(400, "Only purpose 'batch' is supported", "invalid_request_error", "unsupported_feature");
     if (!file || typeof file === "string") throw new HttpError(400, "Missing 'file' part");
     if (file.size > this.cfg.batchMaxFileBytes) throw new HttpError(413, `File exceeds ${this.cfg.batchMaxFileBytes} bytes`);
+    if (used + file.size > this.cfg.batchMaxStorageBytes) throw storageFull(this.cfg.batchMaxStorageBytes, used);
     const content = await file.text();
     const id = `file-${newId("x").slice(2)}`;
     await this.store.createBatchFile({ id, userId, purpose: "batch", filename: (file.name || "batch.jsonl").slice(0, 255), content });
@@ -235,6 +251,9 @@ export class BatchApi {
     }
     const input = await this.ownFile(parsed.data.input_file_id, userId);
     if (input.purpose !== "batch") throw new HttpError(400, "input_file_id must be a file uploaded with purpose 'batch'");
+    // Results need room too; the runner stops a batch whose results fill the account (batch-runner.ts).
+    const used = await this.store.batchStorageBytes(userId);
+    if (used >= this.cfg.batchMaxStorageBytes) throw storageFull(this.cfg.batchMaxStorageBytes, used);
     const lines = parseBatchInput((await this.store.getBatchFileContent(input.id)) ?? "", this.cfg.batchMaxRequests);
 
     const id = `batch_${newId("x").slice(2)}`;

@@ -422,3 +422,62 @@ describe("API key spend limits (007_key_spend_limits.sql)", () => {
     assert.equal(Number((await q("select spend_limit_microcents from api_keys where id = 'ka'")).rows[0]!.spend_limit_microcents ?? -1), -1);
   });
 });
+
+describe("API hardening (008_api_hardening.sql)", () => {
+  let db: PGlite;
+  const q = (sql: string, params: unknown[] = []) => db.query<Record<string, unknown>>(sql, params);
+  before(async () => {
+    ({ db } = await startPglite());
+    await createUsers(db, [ALICE, BOB]);
+    await q("insert into api_keys (id, user_id, key_hash, key_prefix, label) values ('kb', $1, 'hb', 'sk-b', 'bob')", [BOB]);
+    // Orchestrator-side writes (owner role): two recent requests for Bob, an old one for Bob, one for Alice.
+    await q(
+      `insert into requests (id, api_key_id, user_id, model, stream, status, prompt_tokens, completion_tokens, cost_microcents, created_at) values
+         ('r1', 'kb', $1, 'm', true, 'completed', 10, 20, 300, now() - interval '1 day'),
+         ('r2', 'kb', $1, 'm', false, 'failed', 5, 0, 0, now()),
+         ('r-old', 'kb', $1, 'm', false, 'completed', 1000, 1000, 99999, now() - interval '31 days'),
+         ('r-alice', null, $2, 'm', false, 'completed', 7, 7, 70, now())`,
+      [BOB, ALICE],
+    );
+  });
+  after(() => db.close());
+
+  it("a revoked key can't be restored, by its owner or anyone else", async () => {
+    await asUser(db, BOB, async () => {
+      await q("update api_keys set revoked_at = now() where id = 'kb'");
+      await assert.rejects(q("update api_keys set revoked_at = null where id = 'kb'"), /revoked and cannot be restored/);
+      await q("update api_keys set label = 'old bob key' where id = 'kb'"); // other columns stay editable
+    });
+    await assert.rejects(q("update api_keys set revoked_at = null where id = 'kb'"), /cannot be restored/, "not even the orchestrator's role");
+    const row = (await q("select revoked_at, label from api_keys where id = 'kb'")).rows[0]!;
+    assert.notEqual(row.revoked_at, null);
+    assert.equal(row.label, "old bob key");
+  });
+
+  it("buyer_usage_30d sums only the caller's requests from the last 30 days, without the 1000-row cap", async () => {
+    await asUser(db, BOB, async () => {
+      const { rows } = await q("select user_id, requests, tokens, cost_microcents from buyer_usage_30d");
+      assert.deepEqual(
+        rows.map((r) => [r.user_id, Number(r.requests), Number(r.tokens), Number(r.cost_microcents)]),
+        [[BOB, 2, 35, 300]],
+      );
+    });
+    await asUser(db, ALICE, async () => {
+      const { rows } = await q("select requests, tokens, cost_microcents from buyer_usage_30d");
+      assert.deepEqual(rows.map((r) => [Number(r.requests), Number(r.tokens), Number(r.cost_microcents)]), [[1, 14, 70]]);
+      await assert.rejects(q("insert into buyer_usage_30d (user_id) values ($1)", [ALICE]), /permission denied|cannot insert/);
+    });
+  });
+
+  it("anonymous users can't read the usage view, and re-running migrations keeps all of it", async () => {
+    await db.exec("set role anon");
+    try {
+      await assert.rejects(q("select * from buyer_usage_30d"), /permission denied/);
+    } finally {
+      await db.exec("reset role");
+    }
+    await applyMigrations(db);
+    await assert.rejects(q("update api_keys set revoked_at = null where id = 'kb'"), /cannot be restored/);
+    await asUser(db, BOB, async () => assert.equal((await q("select requests from buyer_usage_30d")).rows.length, 1));
+  });
+});

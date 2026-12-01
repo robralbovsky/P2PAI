@@ -58,6 +58,21 @@ for chunk in stream:
     print(chunk.choices[0].delta.content or "", end="")`;
 }
 
+/** Python, one JSON response (no streaming), printing the text and the metered usage. */
+export function pythonSdkNonStream(baseUrl: string, model: string): string {
+  return `import os
+from openai import OpenAI
+
+client = OpenAI(base_url="${baseUrl}/v1", api_key=os.environ["P2P_API_KEY"])
+resp = client.chat.completions.create(
+    model="${model}",
+    messages=[{"role": "user", "content": "Hello!"}],
+    max_tokens=200,
+)
+print(resp.choices[0].message.content)
+print(resp.usage)`;
+}
+
 export function nodeSdk(baseUrl: string, model: string): string {
   return `import OpenAI from "openai";
 

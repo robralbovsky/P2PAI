@@ -49,6 +49,9 @@ Options:
   --identity-file <path>   Where the node id/secret is stored                   [default ~/.p2pai/identity.json]
   --mock-tps <n>           mock backend: tokens per second                      [default 40]
   --mock-crash-trigger <s> mock backend: exit after 5 tokens when the prompt contains <s> (failover testing)
+  --mock-stall-trigger <s> mock backend: never answer a prompt containing <s> (timeout testing)
+  --mock-error-trigger <s> mock backend: fail a prompt containing <s> with a retryable error naming a LAN address
+  --mock-reject-trigger <s> mock backend: refuse a prompt containing <s> as invalid (non-retryable)
   --json                   doctor: print one machine-readable JSON report instead of text
   -h, --help
 
@@ -72,6 +75,9 @@ const { values, positionals } = parseArgs({
     "identity-file": { type: "string" },
     "mock-tps": { type: "string", default: "40" },
     "mock-crash-trigger": { type: "string" },
+    "mock-stall-trigger": { type: "string" },
+    "mock-error-trigger": { type: "string" },
+    "mock-reject-trigger": { type: "string" },
     json: { type: "boolean", default: false },
     help: { type: "boolean", short: "h", default: false },
   },
@@ -93,7 +99,13 @@ function makeBackend(kind: string): Backend {
     case "vllm": // OpenAI-compatible; only the default port differs.
       return new OpenAiCompatBackend(url ?? "http://127.0.0.1:8000", values["backend-api-key"]);
     case "mock":
-      return new MockBackend({ tps: Number(values["mock-tps"]), crashTrigger: values["mock-crash-trigger"] ?? null });
+      return new MockBackend({
+        tps: Number(values["mock-tps"]),
+        crashTrigger: values["mock-crash-trigger"] ?? null,
+        stallTrigger: values["mock-stall-trigger"] ?? null,
+        errorTrigger: values["mock-error-trigger"] ?? null,
+        rejectTrigger: values["mock-reject-trigger"] ?? null,
+      });
     default:
       console.error(`Unknown --backend ${kind}. Use ollama | mlx | vllm | openai-compat | mock.`);
       process.exit(2);

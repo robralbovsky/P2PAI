@@ -2,6 +2,14 @@ import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 import { z } from "zod";
+import {
+  DEFAULT_BATCH_MAX_FILE_BYTES,
+  DEFAULT_BATCH_MAX_REQUESTS,
+  DEFAULT_BATCH_MAX_STORAGE_BYTES,
+  DEFAULT_BATCH_RETENTION_MS,
+  DEFAULT_MAX_CONCURRENT_PER_USER,
+  DEFAULT_RATE_LIMIT_RPM,
+} from "@p2pai/shared/limits";
 import { type ModelPriceOverrides, perMillionUsdToMicrocents } from "@p2pai/shared/pricing";
 import { parseCorsOrigins } from "./api/http-util";
 
@@ -77,6 +85,12 @@ export const config = {
   firstTokenTimeoutMs: num("P2P_FIRST_TOKEN_TIMEOUT_MS", 120_000),
   stallTimeoutMs: num("P2P_STALL_TIMEOUT_MS", 30_000),
   queueTimeoutMs: num("P2P_QUEUE_TIMEOUT_MS", 30_000),
+  /**
+   * Non-streaming requests still running after this long get their 200 headers and a newline every 15 s
+   * (JSON allows leading whitespace), so Cloudflare's 100 s wait for the first byte never turns them into a
+   * 524 HTML page. After that, an error is sent as an OpenAI error body with status 200.
+   */
+  nonStreamKeepaliveMs: num("P2P_NONSTREAM_KEEPALIVE_MS", 60_000),
   rebenchIntervalMs: num("P2P_REBENCH_INTERVAL_MS", 6 * 60 * 60 * 1000),
   benchRetryMs: num("P2P_BENCH_RETRY_MS", 10 * 60 * 1000),
   heartbeatIntervalMs: num("P2P_HEARTBEAT_INTERVAL_MS", 10_000),
@@ -95,9 +109,9 @@ export const config = {
   spoofTolerance: num("P2P_SPOOF_TOLERANCE", 1.5),
   maxBodyBytes: num("P2P_MAX_BODY_BYTES", 4 * 1024 * 1024),
   /** Requests per minute per API key (token bucket; 0 = unlimited). 429 + Retry-After above it. */
-  rateLimitRpm: num("P2P_RATE_LIMIT_RPM", 120),
+  rateLimitRpm: num("P2P_RATE_LIMIT_RPM", DEFAULT_RATE_LIMIT_RPM),
   /** Interactive requests one account may have running at once (0 = unlimited). Batch work is paced separately. */
-  maxConcurrentPerUser: num("P2P_MAX_CONCURRENT_PER_USER", 8),
+  maxConcurrentPerUser: num("P2P_MAX_CONCURRENT_PER_USER", DEFAULT_MAX_CONCURRENT_PER_USER),
   /**
    * Completion tokens a request without max_tokens is assumed to use when reserving its cost. When the balance
    * can't cover even that, max_tokens is lowered to what the balance can pay for.
@@ -106,10 +120,12 @@ export const config = {
   /** Per-model prices that override the size tiers (see parseModelPrices). */
   modelPrices: parseModelPrices(env("P2P_MODEL_PRICES")),
   /** Batch API: largest input file, how many batch requests run at once, how long files are kept. */
-  batchMaxFileBytes: num("P2P_BATCH_MAX_FILE_BYTES", 5 * 1024 * 1024),
-  batchMaxRequests: num("P2P_BATCH_MAX_REQUESTS", 10_000),
+  batchMaxFileBytes: num("P2P_BATCH_MAX_FILE_BYTES", DEFAULT_BATCH_MAX_FILE_BYTES),
+  batchMaxRequests: num("P2P_BATCH_MAX_REQUESTS", DEFAULT_BATCH_MAX_REQUESTS),
   batchConcurrency: num("P2P_BATCH_CONCURRENCY", 2),
-  batchRetentionMs: num("P2P_BATCH_RETENTION_MS", 7 * 24 * 60 * 60 * 1000),
+  batchRetentionMs: num("P2P_BATCH_RETENTION_MS", DEFAULT_BATCH_RETENTION_MS),
+  /** Batch API: most bytes of files (inputs and results) one account may keep stored at once. */
+  batchMaxStorageBytes: num("P2P_BATCH_MAX_STORAGE_BYTES", DEFAULT_BATCH_MAX_STORAGE_BYTES),
   /** Discord webhook for operator alerts (new verified host, founding slot claimed, grid empty/recovered). Unset = off. */
   discordWebhookUrl: env("P2P_DISCORD_WEBHOOK_URL") || undefined,
   logLevel: env("P2P_LOG_LEVEL", "info")!,

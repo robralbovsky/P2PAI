@@ -54,6 +54,10 @@ function start(name: string, cwd: string, args: string[], env: Record<string, st
   return p;
 }
 
+/**
+ * Every mock host fails prompts containing FAIL_ME (retryable, with a LAN address in the text) and refuses
+ * REJECT_ALL as invalid. `extra` comes last, so a node can override a trigger (parseArgs keeps the last value).
+ */
 function startAgent(name: string, extra: string[] = [], joinToken = hostJoin) {
   const port = new URL(base).port;
   return start(name, path.join(root, "host-agent"), [
@@ -63,9 +67,14 @@ function startAgent(name: string, extra: string[] = [], joinToken = hostJoin) {
     "--join-token", joinToken,
     "--name", name,
     "--identity-file", path.join(tmp, `${name}.json`),
+    "--mock-error-trigger", "FAIL_ME",
+    "--mock-reject-trigger", "REJECT_ALL",
     ...extra,
   ]);
 }
+
+/** Host error text must never reach buyers: these are the fake LAN details the mock puts in its errors. */
+const HOST_TEXT = /192\.168|10\.0\.0|ECONNREFUSED|fetch failed|context window \(http/;
 
 async function waitFor<T>(what: string, fn: () => Promise<T | null | undefined | false>, timeoutMs = 20_000): Promise<T> {
   const deadline = Date.now() + timeoutMs;
@@ -152,6 +161,9 @@ describe("p2pai end-to-end", () => {
       P2P_STALL_TIMEOUT_MS: "5000",
       P2P_QUEUE_TIMEOUT_MS: "5000",
       P2P_MAX_CONCURRENT_PER_USER: "2",
+      // Above the 5 s queue timeout, so a quick 503 keeps its status; below the 10 s first-token timeout.
+      P2P_NONSTREAM_KEEPALIVE_MS: "7000",
+      P2P_BATCH_MAX_STORAGE_BYTES: "200000",
     });
     await waitFor("orchestrator /health", async () => (await fetch(`${base}/health`)).ok);
     hostJoin = (await adminPost("/admin/join-tokens", { userId: "host-e2e", label: "e2e hosts" })).token;
@@ -176,6 +188,10 @@ describe("p2pai end-to-end", () => {
     assert.equal(res.status, 200);
     assert.equal(body.object, "list");
     assert.ok(body.data.some((m: any) => m.id === "mock-echo" && m.object === "model"));
+    // `created` must not change between calls (clients cache the list).
+    await new Promise((r) => setTimeout(r, 1100));
+    const again: any = await (await fetch(`${base}/v1/models`)).json();
+    assert.equal(again.data.find((m: any) => m.id === "mock-echo").created, body.data.find((m: any) => m.id === "mock-echo").created);
   });
 
   it("/health counts the verified idle node as online and free, and lists its model", async () => {
@@ -226,6 +242,13 @@ describe("p2pai end-to-end", () => {
   it("400s unsupported features", async () => {
     const res = await chat({ model: "mock-echo", tools: [{ type: "function" }], messages: [{ role: "user", content: "hi" }] });
     assert.equal(res.status, 400);
+    const lp = await chat({ model: "mock-echo", logprobs: true, messages: [{ role: "user", content: "hi" }] });
+    assert.equal(lp.status, 400);
+    assert.equal(((await lp.json()) as any).error.param, "logprobs");
+    // SDK wrappers send logprobs: null / false by default: that must still work.
+    const ok = await chat({ model: "mock-echo", logprobs: false, top_logprobs: null, messages: [{ role: "user", content: "hi" }] });
+    assert.equal(ok.status, 200);
+    assert.equal(((await ok.json()) as any).choices[0].logprobs, null);
   });
 
   it("streams tokens with usage and writes the ledger", async () => {
@@ -354,7 +377,8 @@ describe("p2pai end-to-end", () => {
     assert.ok(key.key.startsWith("sk-p2p-"));
     await fund("buyer-dave", 5);
 
-    startAgent("node-c", ["--mock-tps", "400"], jt.token);
+    // The fastest node, so it is picked first. It alone stalls on STALL_ME and refuses anything containing REJECT_.
+    startAgent("node-c", ["--mock-tps", "400", "--mock-stall-trigger", "STALL_ME", "--mock-reject-trigger", "REJECT_"], jt.token);
     const nodeC = await verifiedNode("node-c");
     assert.equal(nodeC.userId, "host-carol");
 
@@ -405,11 +429,14 @@ describe("p2pai end-to-end", () => {
     assert.ok(!(await ids()).includes("mock-echo:trusted"));
   });
 
-  const uploadBatch = async (lines: unknown[], key = API_KEY) => {
+  const postFile = (lines: unknown[], key = API_KEY) => {
     const form = new FormData();
     form.append("purpose", "batch");
     form.append("file", new Blob([lines.map((l) => JSON.stringify(l)).join("\n") + "\n"]), "requests.jsonl");
-    const res = await fetch(`${base}/v1/files`, { method: "POST", headers: { Authorization: `Bearer ${key}` }, body: form });
+    return fetch(`${base}/v1/files`, { method: "POST", headers: { Authorization: `Bearer ${key}` }, body: form });
+  };
+  const uploadBatch = async (lines: unknown[], key = API_KEY) => {
+    const res = await postFile(lines, key);
     assert.equal(res.status, 200);
     return (await res.json()) as any;
   };
@@ -517,7 +544,9 @@ describe("p2pai end-to-end", () => {
     const results = await Promise.all([0, 1, 2].map(() => chat({ model: "mock-echo", messages: [{ role: "user", content: long }] }, key)));
     const statuses = results.map((r) => r.status).sort();
     assert.deepEqual(statuses, [200, 200, 429], "P2P_MAX_CONCURRENT_PER_USER=2 in this test");
-    const limited: any = await results.find((r) => r.status === 429)!.json();
+    const limitedRes = results.find((r) => r.status === 429)!;
+    assert.equal(limitedRes.headers.get("retry-after"), "2");
+    const limited: any = await limitedRes.json();
     assert.deepEqual([limited.error.type, limited.error.code], ["requests", "rate_limit_exceeded"]);
     await Promise.all(results.filter((r) => r.status === 200).map((r) => r.text()));
   });
@@ -535,6 +564,127 @@ describe("p2pai end-to-end", () => {
     assert.ok(Number(limited!.headers.get("retry-after")) >= 1);
     assert.equal(((await limited!.json()) as any).error.code, "rate_limit_exceeded");
     assert.equal((await chat({ model: "mock-echo", messages: [{ role: "user", content: "other key" }] })).status, 200, "other keys unaffected");
+  });
+
+  // ── Failed attempts: what the buyer pays and sees, and which host gets a strike ──
+  // Online now: node-b (50 tok/s) and node-c (400 tok/s, picked first). Strikes are counted per node and reset by
+  // a success; three in a row mean a 5-minute cooldown, so each test below leaves every node under that.
+  const nodeId = async (name: string) => (await admin("/admin/nodes")).nodes.find((n: any) => n.name === name && n.online).id as string;
+  const lastRequest = async () => (await admin("/admin/requests?limit=1")).requests[0];
+  const strikesOf = async (id: string) => (await admin(`/admin/nodes/${id}/events?limit=200`)).events.filter((e: any) => e.type === "job_failed");
+  /** A normal request lands on node-c (fastest) and resets its strikes. */
+  const resetNodeC = async () => {
+    const r: any = await (await chat({ model: "mock-echo", messages: [{ role: "user", content: "all good" }] })).json();
+    assert.equal(r.choices[0].message.content, "Echo: all good");
+  };
+
+  it("a request every host fails is free, gets Retry-After, and never shows the hosts' own error text", async () => {
+    await fund("buyer-fail", 5);
+    const key = (await adminPost("/admin/keys", { userId: "buyer-fail", label: "unlucky" })).key;
+    const res = await chat({ model: "mock-echo", messages: [{ role: "user", content: "FAIL_ME please" }] }, key);
+    const text = await res.text();
+    assert.equal(res.status, 503, text);
+    assert.equal(res.headers.get("retry-after"), "5");
+    const err = JSON.parse(text).error;
+    assert.deepEqual([err.type, err.code, err.param], ["server_error", "upstream_failed", null]);
+    assert.equal(err.message, "All hosts failed (host error). Retry shortly.");
+    assert.doesNotMatch(text, HOST_TEXT);
+
+    assert.deepEqual(await creditOf("buyer-fail"), { balanceMicrocents: usd(5), promoMicrocents: 0 }, "not charged");
+    const req = await lastRequest();
+    assert.deepEqual([req.status, req.costMicrocents, req.attempts], ["failed", 0, 2]);
+    assert.doesNotMatch(req.error, HOST_TEXT, "requests.error is shown on the buyer dashboard");
+    const { ledger } = await admin(`/admin/requests/${req.id}`);
+    assert.equal(ledger.length, 2, "one row per host tried");
+    for (const row of ledger) {
+      assert.deepEqual([row.status, row.costMicrocents, row.payoutMicrocents, row.credited], ["failed", 0, 0, { promptTokens: 0, completionTokens: 0 }]);
+      assert.match(row.error, /192\.168\.77\.7/, "the host's own text stays in the operator-only ledger");
+    }
+    await resetNodeC();
+  });
+
+  it("a host that times out before its first token costs nothing; the host that serves is the only one paid", async () => {
+    await fund("buyer-slow", 5);
+    const key = (await adminPost("/admin/keys", { userId: "buyer-slow", label: "patient" })).key;
+    const [c, b] = [await nodeId("node-c"), await nodeId("node-b")];
+    // Non-streaming and slower than P2P_NONSTREAM_KEEPALIVE_MS (7 s): 200 is sent early, then newlines, then the JSON.
+    const res = await chat({ model: "mock-echo", messages: [{ role: "user", content: "STALL_ME then answer" }] }, key);
+    assert.equal(res.status, 200);
+    const text = await res.text();
+    assert.ok(text.startsWith("\n"), "keepalive newline before the body");
+    const body = JSON.parse(text);
+    assert.equal(body.choices[0].message.content, "Echo: STALL_ME then answer");
+    assert.ok(body.usage.prompt_tokens > 0, "the prompt is billed by the host that answered");
+
+    const { ledger } = await admin(`/admin/requests/${body.id}`);
+    assert.deepEqual(ledger.map((r: any) => r.nodeId), [c, b], "node-c (fastest) first, then node-b");
+    assert.deepEqual([ledger[0].status, ledger[0].costMicrocents, ledger[0].payoutMicrocents, ledger[0].partial], ["failed", 0, 0, false]);
+    assert.equal(ledger[0].error, "timeout (first_token)");
+    assert.equal(ledger[1].status, "completed");
+    assert.ok(ledger[1].costMicrocents > 0 && ledger[1].payoutMicrocents > 0);
+    assert.equal((await lastRequest()).costMicrocents, ledger[1].costMicrocents);
+    assert.deepEqual(await creditOf("buyer-slow"), { balanceMicrocents: usd(5) - ledger[1].costMicrocents, promoMicrocents: 0 });
+    await resetNodeC();
+  });
+
+  it("a request every host refuses is a 400 in our own words, streamed cleanly, and costs nobody a strike", async () => {
+    const [c, b] = [await nodeId("node-c"), await nodeId("node-b")];
+    const before = [(await strikesOf(c)).length, (await strikesOf(b)).length];
+    const res = await chat({ model: "mock-echo", stream: true, messages: [{ role: "user", content: "REJECT_ALL this" }] });
+    assert.equal(res.status, 200, "the stream had started when the first host was assigned");
+    const text = await res.text();
+    const { done, chunks } = parseSse(text);
+    assert.ok(done, "ends with [DONE]");
+    assert.deepEqual(chunks.at(-1).error, {
+      message: "The model host rejected this request as invalid (for example, the prompt is longer than the model's context window).",
+      type: "invalid_request_error",
+      param: null,
+      code: "invalid_request",
+    });
+    assert.doesNotMatch(text, HOST_TEXT);
+    const { ledger } = await admin(`/admin/requests/${(await lastRequest()).id}`);
+    assert.deepEqual(ledger.map((r: any) => r.nodeId).sort(), [b, c].sort(), "a second host was asked");
+    assert.ok(ledger.every((r: any) => r.costMicrocents === 0 && r.payoutMicrocents === 0));
+    assert.deepEqual([(await strikesOf(c)).length, (await strikesOf(b)).length], before, "a bad request must not cool hosts down");
+  });
+
+  it("a host that refuses what another host then serves gets a strike", async () => {
+    const [c, b] = [await nodeId("node-c"), await nodeId("node-b")];
+    const before = (await strikesOf(c)).length;
+    const body: any = await (await chat({ model: "mock-echo", messages: [{ role: "user", content: "REJECT_ONE please" }] })).json();
+    assert.equal(body.choices[0].message.content, "Echo: REJECT_ONE please");
+    const { ledger } = await admin(`/admin/requests/${body.id}`);
+    assert.deepEqual(ledger.map((r: any) => r.nodeId), [c, b]);
+    assert.equal(ledger[0].costMicrocents, 0);
+    const strikes = await strikesOf(c);
+    assert.equal(strikes.length, before + 1);
+    assert.equal(strikes[0].detail.reason, "refused a request another host served");
+    await resetNodeC();
+  });
+
+  it("Batch API: uploads share the key's rate limit and the account's storage cap", async () => {
+    const key = (await adminPost("/admin/keys", { userId: "buyer-files", label: "files" })).key;
+    // ~1 KB per line: 120 lines ≈ 120 KB, under the 200 KB cap of this test (P2P_BATCH_MAX_STORAGE_BYTES); two are over.
+    const lines = Array.from({ length: 120 }, (_, i) => line(`r${i}`, { model: "mock-echo", messages: [{ role: "user", content: "x".repeat(900) }] }));
+    const first = await uploadBatch(lines, key);
+    const full = await postFile(lines, key);
+    assert.equal(full.status, 400);
+    const err: any = await full.json();
+    assert.equal(err.error.code, "storage_limit_exceeded");
+    assert.match(err.error.message, /DELETE \/v1\/files/);
+    assert.equal((await api(`/v1/files/${first.id}`, { method: "DELETE" }, key)).status, 200);
+    await uploadBatch(lines, key);
+
+    let limited: Response | null = null;
+    for (let i = 0; i < 125 && !limited; i++) {
+      // Refused before anything is stored (not multipart), but it still counts against the key's rate.
+      const res = await fetch(`${base}/v1/files`, { method: "POST", headers: { Authorization: `Bearer ${key}`, "Content-Type": "text/plain" }, body: "x" });
+      if (res.status === 429) limited = res;
+      else await res.text();
+    }
+    assert.ok(limited, "429 within the default 120 requests per minute");
+    assert.ok(Number(limited!.headers.get("retry-after")) >= 1);
+    assert.equal(((await limited!.json()) as any).error.code, "rate_limit_exceeded");
   });
 
   it("rejects enrollment with an unknown join token", async () => {

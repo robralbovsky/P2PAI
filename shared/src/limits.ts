@@ -1,0 +1,13 @@
+// API limits every buyer gets. They are the orchestrator's defaults (env vars override them, see CLAUDE.md §4) and
+// the numbers the web app publishes on the landing page and /docs, so they are defined once, here.
+
+/** Requests per minute per API key, across every POST (chat completions, file uploads, batch creation). */
+export const DEFAULT_RATE_LIMIT_RPM = 120;
+/** Interactive requests one account may have running at once. Batch API work does not count. */
+export const DEFAULT_MAX_CONCURRENT_PER_USER = 8;
+/** Batch API: largest input file, most requests in one file, and bytes of files one account may keep stored. */
+export const DEFAULT_BATCH_MAX_FILE_BYTES = 5 * 1024 * 1024;
+export const DEFAULT_BATCH_MAX_REQUESTS = 10_000;
+export const DEFAULT_BATCH_MAX_STORAGE_BYTES = 25 * 1024 * 1024;
+/** Batch files and finished batches are deleted after this long. */
+export const DEFAULT_BATCH_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;

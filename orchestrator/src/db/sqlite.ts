@@ -534,6 +534,9 @@ export class SqliteStore implements Store {
   async deleteBatchFile(id: string) {
     this.run("DELETE FROM batch_files WHERE id = ?", id);
   }
+  async batchStorageBytes(userId: string) {
+    return Number(this.get("SELECT COALESCE(SUM(bytes), 0) AS n FROM batch_files WHERE user_id = ?", userId)?.n ?? 0);
+  }
   async createBatch(b: Parameters<Store["createBatch"]>[0]) {
     const t = now();
     this.run(

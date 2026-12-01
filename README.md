@@ -239,7 +239,8 @@ Production behaviour:
 | Cloudflare's ~100 s idle WebSocket cutoff | Pings every host every 20 s. Agents ping too and drop a socket that has been silent for 50 s, then reconnect with exponential backoff and jitter. |
 | Restarts (`systemctl restart`) | On SIGTERM/SIGINT: `/health` returns 503, new completions get 503, in-flight completions drain (up to `P2P_SHUTDOWN_GRACE_MS`). Then host sockets close with code 1012 (agents reconnect in about 1–2 s), followed by the HTTP server and the Postgres pool. Exits 0. |
 | Health | `GET /health` runs `select 1` against the DB (with a timeout). It returns 200 `{"ok":true,"db":{"ok":true,...}}`, or 503 `db_unavailable` / `shutting_down`. Driver errors are logged, never returned. |
-| CORS | `P2P_CORS_ORIGIN`: comma-separated allow-list, or `*` (the default; fine because API keys are bearer tokens, not cookies). |
+| CORS | The OpenAI-compatible API (`/v1/*`) answers every origin (`Access-Control-Allow-Origin: *`, preflight allows `Authorization`, `Content-Type` and SDK headers, exposes `Retry-After`): keys are bearer tokens, not cookies, so browser apps can call it. Every other route (`/health`, `/network/*`, `/admin/*`) follows `P2P_CORS_ORIGIN`: a comma-separated allow-list, or `*` (the default). |
+| Cloudflare's 100 s wait for a response | Streams send SSE keepalives. A non-streaming request still running after `P2P_NONSTREAM_KEEPALIVE_MS` (60 s) is sent its `200` early, then a newline every 15 s until the JSON body (valid JSON: leading whitespace is allowed), so it never becomes a 524 HTML page. An error after that point arrives as an OpenAI error body with status 200. |
 | Proxy headers | `X-Forwarded-For`, `X-Forwarded-Proto` and `CF-Connecting-IP` are trusted only from loopback, i.e. cloudflared on the same VM (`P2P_TRUST_PROXY`). |
 
 ### Web → Vercel Hobby
@@ -264,6 +265,7 @@ Production behaviour:
 5. In Supabase, open **Authentication → URL Configuration**. Set **Site URL** to `https://YOUR-APP.vercel.app` and add
    `https://YOUR-APP.vercel.app/auth/confirm` to **Redirect URLs**.
 6. On the VM, set `P2P_CORS_ORIGIN=https://YOUR-APP.vercel.app` in `/opt/p2pai/.env`, then run `sudo systemctl restart p2pai-orchestrator`.
+   (This limits `/health`, `/network/*` and `/admin/*`; the `/v1/*` API is open to every origin.)
 
 To check the same build locally: `npm ci && npm run build -w web`.
 
@@ -304,7 +306,12 @@ whenever you re-run 003). The orchestrator refuses to start against a database w
 
 - Every new account gets **$1.00 of starter credit**, tracked separately as `credit_balances.promo_microcents`.
 - A request needs a balance above zero to start; otherwise it gets **402** `insufficient_quota` (OpenAI error shape)
-  and no host is used. Each attempt is debited when it ends, starter credit first.
+  and no host is used. Its attempts are priced as they end and debited together, once, when the request ends,
+  starter credit first.
+- **Failed requests are free.** A request that ends in an error (every host failed, or hosts refused it) is not debited
+  and pays no host, even if a host streamed part of an answer first. An attempt that produced no text (timed out before
+  its first token, dropped, answered "busy") costs nothing and earns nothing, so stalling never pays. A buyer who
+  disconnects pays for what was generated until then.
 - While a request runs, its worst-case cost is held against the balance, so many requests at once can't spend more than
   the account has. When the balance is low, `max_tokens` is lowered to what it can pay for (the reply ends with
   `finish_reason: "length"`); if it can't pay for even one token, the request gets 402.
@@ -319,9 +326,14 @@ start at $0, so their requests get 402 until they have a balance.
 
 Run [`007_key_spend_limits.sql`](supabase/migrations/007_key_spend_limits.sql).
 
-- **Per key:** `P2P_RATE_LIMIT_RPM` requests per minute (default 120). Above it: 429 `rate_limit_exceeded` with a
-  `Retry-After` header (the OpenAI SDKs retry these automatically).
-- **Per account:** `P2P_MAX_CONCURRENT_PER_USER` requests running at once (default 8). Batch API work doesn't count.
+- **Per key:** `P2P_RATE_LIMIT_RPM` requests per minute (default 120), shared by every POST: chat completions, file
+  uploads and batch creation. Above it: 429 `rate_limit_exceeded` with a `Retry-After` header (the OpenAI SDKs retry
+  these automatically).
+- **Per account:** `P2P_MAX_CONCURRENT_PER_USER` requests running at once (default 8), 429 with `Retry-After: 2`. Batch
+  API work doesn't count. A 503 (no free host, or restarting) carries `Retry-After: 5`.
+- **Batch storage per account:** `P2P_BATCH_MAX_STORAGE_BYTES` (default 25 MB) of batch files, inputs and results
+  together. An upload or batch over it gets 400 `storage_limit_exceeded`; a running batch whose results fill it stops
+  with that error.
 - **Spend limit per key:** buyers set it on the API dashboard when creating a key, or later in the keys table (empty = no
   limit). The dashboard shows what each key has spent. A key at its limit gets 402 `key_spend_limit_reached`, and its
   batches stop. Useful for keys given to scripts, teammates or client apps, and it caps the damage of a leaked key.
@@ -349,7 +361,23 @@ Run [`006_trusted_hosts_and_batches.sql`](supabase/migrations/006_trusted_hosts_
   `POST /v1/batches` with `endpoint: "/v1/chat/completions"` and `completion_window: "24h"`. It costs half the normal
   price and runs only on idle hosts. Poll `GET /v1/batches/:id`, download `GET /v1/files/:output_file_id/content`, or
   `POST /v1/batches/:id/cancel`. Works with the OpenAI SDKs' `files.create` / `batches.create`. Limits: 5 MB and 10,000
-  requests per file; batches and files are deleted after 7 days.
+  requests per file, 25 MB stored per account; batches and files are deleted after 7 days.
+
+### API hardening (before external traffic)
+
+Run [`008_api_hardening.sql`](supabase/migrations/008_api_hardening.sql) after 007 (safe to re-run). Deploy the web
+app after applying it: the API dashboard reads its 30-day totals from the new view.
+
+- A revoked API key can never be restored, even by its owner through the Data API (a trigger refuses it).
+- `buyer_usage_30d`: the dashboard's Requests / Tokens / Spend (30 days), summed in SQL instead of from at most 1000 rows.
+- An index on `batch_files (user_id)` for the per-account storage check.
+
+Buyer-facing error messages are always written by the orchestrator. A host's own error text (which can name its LAN
+addresses) goes only to the logs and the operator-only `usage_ledger.error`. A host that calls a request invalid gets a
+second opinion: if another host serves it, the refusing host gets a failure strike; if a second host refuses too, the
+buyer gets 400 `invalid_request` and nobody gets a strike (so bad requests can't push honest hosts into cooldown).
+
+Public API reference for buyers: `/docs` on the web app (base URL, SDK examples, limits, errors, supported features).
 
 ---
 
@@ -416,10 +444,10 @@ npm run agent -- --allow-battery         # MacBooks pause on battery by default
 
 ```bash
 npm run typecheck
-npm test        # 80 tests: e2e (real orchestrator + mock agents), store contract on SQLite AND Postgres,
-                # RLS policies (incl. Stripe credit function), key hashing, pricing, Stripe webhook
-                # checks, anti-spoofing math, CORS / proxy headers,
-                # https→wss conversion, dashboard snippets, /health DB status, graceful shutdown
+npm test        # e2e (real orchestrator + mock agents, incl. stalled/failing/refusing hosts), store contract on
+                # SQLite AND Postgres, RLS policies (incl. Stripe credit function), key hashing, pricing, Stripe
+                # webhook checks, anti-spoofing math, CORS / proxy headers, OpenAI API layer (DB failures,
+                # keepalive, Retry-After), https→wss conversion, dashboard snippets, /health DB status, graceful shutdown
 npm run build   # all workspaces (tsc, orchestrator bundle → dist/index.mjs, next build)
 ```
 
@@ -430,7 +458,7 @@ file in `supabase/migrations/` exactly as written, so you don't need a Supabase 
 
 | Area | Behaviour |
 |---|---|
-| API | `/v1/models` and `/v1/chat/completions` (stream and non-stream). OpenAI error envelope. `stream_options.include_usage`. Usage is also attached to the final chunk. SSE keepalives during cold model loads. CORS allow-list (`P2P_CORS_ORIGIN`). |
+| API | `/v1/models` and `/v1/chat/completions` (stream and non-stream). OpenAI error envelope. `stream_options.include_usage`. Usage is also attached to the final chunk. SSE keepalives during cold model loads; whitespace keepalive for non-streaming requests past 60 s. `Retry-After` on every 429 and 503. `/v1/*` open to every browser origin. Failed requests are free. |
 | Auth | Supabase email/password accounts. Buyer API keys and host join tokens belong to a user and are stored as SHA-256 hashes. Hosts enroll once with a join token, then authenticate with their node ID and secret. |
 | Routing | Picks the node with the fewest active jobs, then the highest measured tok/s. Waits for capacity up to `P2P_QUEUE_TIMEOUT_MS`. |
 | Failover | First-token and stall timeouts. If a node disconnects or errors, the request moves to another node and continues from the text already delivered (up to 3 attempts). If the client disconnects, the job is cancelled on the node. |
@@ -441,7 +469,10 @@ file in `supabase/migrations/` exactly as written, so you don't need a Supabase 
 | Ledger | `usage_ledger`: one row per node attempt, with buyer cost and host payout in micro-cents. The usage counts that hosts report are capped by what the orchestrator can bound, and both the reported and credited counts are stored. SQLite or Postgres. |
 | Host agent | Detects chip, RAM and GPU. Reads macOS idle time and battery state, and Windows idle time. Backends: Ollama, any OpenAI-compatible server (MLX, LM Studio, llama.cpp) and mock. Graceful drain on Ctrl+C. |
 
-Not yet supported, and rejected with a clear 400 error: tool calling, image inputs, `n > 1` and JSON mode.
+Not yet supported, and rejected with a clear 400 error naming the field in `param`: tool calling, image inputs, `n > 1`,
+JSON mode and structured outputs (`response_format` other than `text`), and `logprobs: true` / `top_logprobs`
+(`logprobs: false` or `null` is accepted). Not available (404): `/v1/embeddings`, the Responses API (`/v1/responses`),
+legacy `/v1/completions`, `GET /v1/models/{id}`. Buyers see the full list on `/docs`.
 These are tracked in the CLAUDE.md roadmap.
 
 ## Troubleshooting

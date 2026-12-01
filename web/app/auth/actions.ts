@@ -1,6 +1,7 @@
 "use server";
 import { headers } from "next/headers";
 import { redirect } from "next/navigation";
+import { safeNextPath } from "@/lib/safe-next";
 import { createClient } from "@/lib/supabase/server";
 
 export interface AuthState {
@@ -8,11 +9,8 @@ export interface AuthState {
   message?: string;
 }
 
-/** Only same-site relative redirects (no open redirect via ?next=). */
-const safeNext = (v: FormDataEntryValue | null) => {
-  const s = typeof v === "string" ? v : "";
-  return s.startsWith("/") && !s.startsWith("//") ? s : "/host";
-};
+/** Only same-site paths (no open redirect via ?next=, see safeNextPath). */
+const safeNext = (v: FormDataEntryValue | null) => safeNextPath(v);
 
 function credentials(form: FormData): { email: string; password: string } | { error: string } {
   const email = String(form.get("email") ?? "").trim();

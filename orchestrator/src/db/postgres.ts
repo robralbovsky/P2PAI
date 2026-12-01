@@ -399,6 +399,9 @@ export class PostgresStore implements Store {
   async deleteBatchFile(id: string) {
     await this.db.query("delete from public.batch_files where id = $1", [id]);
   }
+  async batchStorageBytes(userId: string) {
+    return Number((await this.one("select coalesce(sum(bytes), 0)::bigint as n from public.batch_files where user_id = $1", [userId]))?.n ?? 0);
+  }
   async createBatch(b: Parameters<Store["createBatch"]>[0]) {
     await this.db.query(
       `insert into public.batches (id, user_id, api_key_id, input_file_id, output_file_id, error_file_id, endpoint, completion_window,

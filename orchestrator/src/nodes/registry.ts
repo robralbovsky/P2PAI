@@ -35,6 +35,8 @@ export class Registry extends EventEmitter {
   private readonly wss = new WebSocketServer({ noServer: true, maxPayload: 2 * 1024 * 1024 });
   private readonly timers: NodeJS.Timeout[] = [];
   private readonly lastTouch = new Map<string, number>();
+  /** When this process first listed each model: `created` in /v1/models must not change from call to call. */
+  private readonly modelFirstSeen = new Map<string, number>();
 
   constructor(private readonly store: Store, private readonly cfg: Config) {
     super();
@@ -69,9 +71,18 @@ export class Registry extends EventEmitter {
     return this.online().filter((s) => s.canTakeWork(this.cfg.requireVerified, now)).length;
   }
 
-  /** Any connected (even busy/unverified) node advertising this model (on this route)? */
+  /**
+   * A node that may serve buyers once it is free: online, not quarantined and, when P2P_REQUIRE_VERIFIED is on,
+   * verified. A host still running its first benchmark is not listed, so buyers never pick a model that would
+   * only queue until timing out.
+   */
+  private listable(s: NodeSession): boolean {
+    return !s.quarantined && (s.verified || !this.cfg.requireVerified);
+  }
+
+  /** Any listable node (busy, paused or in cooldown included) advertising this model on this route? */
   hasModel(model: string, filter: RouteFilter = {}): boolean {
-    return this.online().some((s) => !s.quarantined && !!s.model(model) && (!filter.trustedOnly || s.trusted));
+    return this.online().some((s) => this.listable(s) && !!s.model(model) && (!filter.trustedOnly || s.trusted));
   }
 
   /** Best routable node: fewest active jobs, then fastest measured tok/s, random tiebreak. */
@@ -117,16 +128,22 @@ export class Registry extends EventEmitter {
   }
 
   /**
-   * Aggregated model catalog across live, non-quarantined nodes. `maxSizeBytes` is the largest weight size any
+   * Aggregated model catalog across listable nodes (see listable()). `maxSizeBytes` is the largest weight size any
    * host reports: a node is billed by its own size, so the price shown for the largest is an upper bound.
-   * `trustedNodes` counts vetted hosts (they also serve `<id>:trusted`).
+   * `trustedNodes` counts vetted hosts (they also serve `<id>:trusted`). `created` is when this process first
+   * listed the model, stable across calls.
    */
   listModels() {
     const byId = new Map<string, { id: string; nodes: number; available: number; trustedNodes: number; trustedAvailable: number; maxSizeBytes: number | null; created: number }>();
     for (const s of this.online()) {
-      if (s.quarantined) continue;
+      if (!this.listable(s)) continue;
       for (const m of s.models) {
-        const e = byId.get(m.id) ?? { id: m.id, nodes: 0, available: 0, trustedNodes: 0, trustedAvailable: 0, maxSizeBytes: null, created: Math.floor(Date.now() / 1000) };
+        let created = this.modelFirstSeen.get(m.id);
+        if (created === undefined) {
+          created = Math.floor(Date.now() / 1000);
+          this.modelFirstSeen.set(m.id, created);
+        }
+        const e = byId.get(m.id) ?? { id: m.id, nodes: 0, available: 0, trustedNodes: 0, trustedAvailable: 0, maxSizeBytes: null, created };
         const routable = s.isRoutable(m.id, this.cfg.requireVerified);
         e.nodes++;
         if (routable) e.available++;
@@ -138,6 +155,8 @@ export class Registry extends EventEmitter {
         byId.set(m.id, e);
       }
     }
+    // Hosts choose model ids, so forget ones no longer served once the map gets large (bounded memory).
+    if (this.modelFirstSeen.size > 5_000) for (const id of this.modelFirstSeen.keys()) if (!byId.has(id)) this.modelFirstSeen.delete(id);
     return [...byId.values()].sort((a, b) => a.id.localeCompare(b.id));
   }
 

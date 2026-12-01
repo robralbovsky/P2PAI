@@ -6,6 +6,7 @@
   "exports": {
     ".": "./src/index.ts",
     "./keys": "./src/keys.ts",
+    "./limits": "./src/limits.ts",
     "./pricing": "./src/pricing.ts",
     "./protocol": "./src/protocol.ts",
     "./urls": "./src/urls.ts"

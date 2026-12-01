@@ -1,7 +1,10 @@
 // Runs a buyer request to completion across nodes: pick → stream → on failure, exclude the node
 // and continue on another one from the already-delivered text. Writes one ledger entry per attempt.
-// Money: a request needs a positive balance to start; each attempt is debited as it ends, and a host is
-// paid only for the share of its work the buyer paid for with bought credit (see splitDebit).
+// Money: a request needs a positive balance to start. Attempts are priced as they end and charged together,
+// once, when the request ends (settle()): a request that completed, or that the buyer walked away from, is
+// debited; a request that failed delivered no answer, so it costs nothing and pays no host. An attempt that
+// produced no text (timed out, dropped, refused) is free and earns nothing. A host is paid only for the share
+// of its work the buyer paid for with bought credit (see splitDebit).
 import {
   type FinishReason,
   type InferParams,
@@ -14,12 +17,13 @@ import {
   splitDebit,
 } from "@p2pai/shared";
 import type { Config } from "../config";
-import type { Store } from "../db/store";
+import type { Store, UsageEntryInput } from "../db/store";
 import { log } from "../log";
 import type { Registry } from "../nodes/registry";
+import type { NodeSession } from "../nodes/session";
 import type { Verifier } from "../nodes/verifier";
 import { creditUsage, promptTokenCap } from "../util/tokens";
-import { describeOutcome, measuredTps, runAttempt } from "./attempt";
+import { describeOutcome, measuredTps, publicOutcome, runAttempt } from "./attempt";
 import { type Reservation, SpendGuard } from "./spend-guard";
 
 export interface CompletionRequest {
@@ -46,11 +50,14 @@ export interface CompletionSink {
   onDelta(text: string): void;
 }
 
+/** Buyer-facing error. `message` is always written by the orchestrator, never copied from a host. */
 export interface DispatchError {
   httpStatus: number;
   type: string;
   code: string;
   message: string;
+  /** Seconds to wait before retrying, sent as Retry-After (429 and 503). */
+  retryAfterSec?: number;
 }
 
 export interface CompletionResult {
@@ -58,19 +65,36 @@ export interface CompletionResult {
   text: string;
   finishReason: FinishReason | null;
   usage: Usage;
-  /** Total charged to the buyer across attempts (micro-cents). */
+  /** Charged to the buyer for the whole request (micro-cents), debited once when it ended. 0 if it failed. */
   costMicrocents: number;
   attempts: number;
   nodes: string[];
   error: DispatchError | null;
 }
 
+/** Hosts free up or reconnect within seconds; a running request of the same account usually ends sooner. */
+export const RETRY_AFTER_NO_CAPACITY_SEC = 5;
+export const RETRY_AFTER_CONCURRENCY_SEC = 2;
+
 const usd = (microcents: number) => `$${(microcents / 100_000_000).toFixed(2)}`;
 
+/** One attempt's ledger row, priced but not charged yet: settle() decides what the buyer pays for it. */
+interface PendingAttempt {
+  entry: Omit<UsageEntryInput, "costMicrocents" | "payoutMicrocents">;
+  costMicrocents: number;
+  /** Host payout before the bought-credit share is applied. */
+  payoutMicrocents: number;
+}
+
 interface AttemptState {
-  rows: number;
+  attempts: PendingAttempt[];
   /** The request's cost reservation, released by run() however the request ends. */
   hold: Reservation | null;
+  /**
+   * Share of host payout backed by bought credit when nothing is debited (a request that cost the buyer
+   * nothing but paid a host, e.g. a failover host re-reading the prompt). Otherwise the debit decides.
+   */
+  fallbackPaidShare: number;
 }
 
 export class Dispatcher {
@@ -87,14 +111,23 @@ export class Dispatcher {
   /** Every request leaves at least one usage_ledger row, even if no node was ever assigned. */
   async run(req: CompletionRequest, sink: CompletionSink, signal: AbortSignal): Promise<CompletionResult> {
     const started = Date.now();
-    const state: AttemptState = { rows: 0, hold: null };
-    let result: CompletionResult;
+    const state: AttemptState = { attempts: [], hold: null, fallbackPaidShare: 1 };
     try {
-      result = await this.runAttempts(req, sink, signal, state);
+      const result = await this.runAttempts(req, sink, signal, state);
+      // Before the reservation is released, so concurrent requests never see the money as free twice.
+      result.costMicrocents = await this.settle(req, result, state, Date.now() - started);
+      return result;
     } finally {
       state.hold?.release();
     }
-    if (state.rows === 0) {
+  }
+
+  /**
+   * Charge the buyer once for the whole request and write its ledger rows. Only a request that completed, or
+   * that the buyer disconnected from (they received what was streamed), is charged.
+   */
+  private async settle(req: CompletionRequest, result: CompletionResult, state: AttemptState, durationMs: number): Promise<number> {
+    if (state.attempts.length === 0) {
       await this.store.addUsageEntry({
         requestId: req.requestId,
         kind: "inference",
@@ -109,12 +142,33 @@ export class Dispatcher {
         credited: { promptTokens: 0, completionTokens: 0 },
         costMicrocents: 0,
         payoutMicrocents: 0,
-        durationMs: Date.now() - started,
+        durationMs,
         tps: null,
         error: result.error?.message ?? null,
       });
+      return 0;
     }
-    return result;
+
+    const billable = result.status !== "failed";
+    const total = billable ? state.attempts.reduce((n, a) => n + a.costMicrocents, 0) : 0;
+    let paidShare = state.fallbackPaidShare;
+    if (total > 0 && req.userId) {
+      const before = await this.store.debitCredits(req.userId, total, req.apiKeyId);
+      if (before) {
+        paidShare = splitDebit(before, total).paidMicrocents / total;
+      } else {
+        paidShare = 0;
+        log.warn("buyer has no balance row at debit; hosts not paid for this request", { requestId: req.requestId });
+      }
+    }
+    for (const a of state.attempts) {
+      await this.store.addUsageEntry({
+        ...a.entry,
+        costMicrocents: billable ? a.costMicrocents : 0,
+        payoutMicrocents: billable ? payableMicrocents(a.payoutMicrocents, paidShare) : 0,
+      });
+    }
+    return total;
   }
 
   private async runAttempts(req: CompletionRequest, sink: CompletionSink, signal: AbortSignal, state: AttemptState): Promise<CompletionResult> {
@@ -123,21 +177,30 @@ export class Dispatcher {
     let delivered = "";
     let promptTokens: number | null = null;
     let completionTokens = 0;
-    let costMicrocents = 0;
     let attempts = 0;
     let assigned = false;
+    /** Buyer-safe reason for the last failed attempt. */
     let lastFailure = "no attempt made";
+    /** A host that called this request invalid. It gets a strike only if another host then serves it. */
+    let refusedBy: NodeSession | null = null;
 
     const result = (status: CompletionResult["status"], finishReason: FinishReason | null, error: DispatchError | null): CompletionResult => ({
       status,
       text: delivered,
       finishReason,
       usage: { promptTokens: promptTokens ?? 0, completionTokens },
-      costMicrocents,
+      costMicrocents: 0, // set by settle()
       attempts,
       nodes,
       error,
     });
+    const invalidRequest = () =>
+      result("failed", null, {
+        httpStatus: 400,
+        type: "invalid_request_error",
+        code: "invalid_request",
+        message: "The model host rejected this request as invalid (for example, the prompt is longer than the model's context window).",
+      });
 
     const filter = { trustedOnly: req.trusted === true, idleOnly: req.batch === true };
     if (!this.registry.hasModel(req.model, filter)) {
@@ -165,10 +228,8 @@ export class Dispatcher {
     const admission = this.admit(req, buyer, balance.balanceMicrocents);
     if ("error" in admission) return result("failed", null, admission.error);
     state.hold = admission.hold;
+    state.fallbackPaidShare = balance.promoMicrocents > 0 ? 0 : 1;
     const baseParams = admission.params;
-    // Share of host payout that is backed by bought credit. Updated by every debit; used as is for an
-    // attempt that costs the buyer nothing (a failover host re-reading the prompt).
-    let paidShare = balance.promoMicrocents > 0 ? 0 : 1;
 
     while (attempts < this.cfg.maxAttempts) {
       if (signal.aborted) return result("client_closed", null, null);
@@ -176,8 +237,14 @@ export class Dispatcher {
       const node = await this.registry.waitForNode(req.model, exclude, req.batch ? 0 : this.cfg.queueTimeoutMs, signal, filter);
       if (signal.aborted) return result("client_closed", null, null);
       if (!node) {
-        const msg = attempts === 0 ? `No host is currently available for '${req.model}'. Retry shortly.` : `All hosts failed (${lastFailure}).`;
-        return result("failed", null, { httpStatus: 503, type: "server_error", code: attempts === 0 ? "no_capacity" : "upstream_failed", message: msg });
+        const msg = attempts === 0 ? `No host is currently available for '${req.model}'. Retry shortly.` : `All hosts failed (${lastFailure}). Retry shortly.`;
+        return result("failed", null, {
+          httpStatus: 503,
+          type: "server_error",
+          code: attempts === 0 ? "no_capacity" : "upstream_failed",
+          message: msg,
+          retryAfterSec: RETRY_AFTER_NO_CAPACITY_SEC,
+        });
       }
 
       attempts++;
@@ -210,16 +277,15 @@ export class Dispatcher {
       );
       const o = r.outcome;
       const done = o.kind === "done";
-      const { reported, credited } = creditUsage({
-        reported: done ? o.usage : null,
-        messages: req.messages,
-        continuation,
-        deliveredText: r.text,
-        chunkCount: r.chunkCount,
-      });
-      // Buyer pays the prompt once (first attempt); each host is paid for its own work.
-      const billPrompt = promptTokens === null;
-      promptTokens ??= credited.promptTokens;
+      // Produced no text and did not finish: free for the buyer, nothing for the host (so stalling or answering
+      // "busy" earns nothing). The prompt is then billed by the attempt that does produce text.
+      const empty = !done && r.chunkCount === 0;
+      const { reported, credited } = empty
+        ? { reported: null, credited: { promptTokens: 0, completionTokens: 0 } }
+        : creditUsage({ reported: done ? o.usage : null, messages: req.messages, continuation, deliveredText: r.text, chunkCount: r.chunkCount });
+      // Buyer pays the prompt once (first attempt with output); each host is paid for its own work.
+      const billPrompt = !empty && promptTokens === null;
+      if (!empty) promptTokens ??= credited.promptTokens;
       completionTokens += credited.completionTokens;
       const tps = measuredTps(r, credited.completionTokens);
       // A buyer's own machine serves them for free and earns nothing: no money moves, so there is
@@ -229,69 +295,60 @@ export class Dispatcher {
         trusted: req.trusted === true,
         batch: req.batch === true,
       });
-      const price = selfServed
-        ? { costMicrocents: 0, payoutMicrocents: 0 }
-        : priceAttempt({
-            price: route.price,
-            hostShare: route.hostShare,
-            promptTokens: credited.promptTokens,
-            completionTokens: credited.completionTokens,
-            billPrompt,
-          });
-      if (price.costMicrocents > 0) {
-        const before = await this.store.debitCredits(buyer, price.costMicrocents, req.apiKeyId);
-        if (before) {
-          paidShare = splitDebit(before, price.costMicrocents).paidMicrocents / price.costMicrocents;
-        } else {
-          paidShare = 0;
-          log.warn("buyer has no balance row at debit; host not paid for this attempt", { requestId: req.requestId, nodeId: node.id });
-        }
-      }
-      const charge = { costMicrocents: price.costMicrocents, payoutMicrocents: payableMicrocents(price.payoutMicrocents, paidShare) };
-      costMicrocents += charge.costMicrocents;
-
-      await this.store.addUsageEntry({
-        requestId: req.requestId,
-        kind: "inference",
-        status: done ? "completed" : o.kind === "aborted" ? "cancelled" : "failed",
-        model: req.model,
-        nodeId: node.id,
-        hostUserId: node.userId,
-        apiKeyId: req.apiKeyId,
-        buyerUserId: req.userId,
-        partial: !done && r.chunkCount > 0,
-        reported,
-        credited,
-        ...charge,
-        durationMs: r.endedAt - r.startedAt,
-        tps,
-        error: done ? null : describeOutcome(o),
+      const price =
+        selfServed || empty
+          ? { costMicrocents: 0, payoutMicrocents: 0 }
+          : priceAttempt({ price: route.price, hostShare: route.hostShare, promptTokens: credited.promptTokens, completionTokens: credited.completionTokens, billPrompt });
+      state.attempts.push({
+        entry: {
+          requestId: req.requestId,
+          kind: "inference",
+          status: done ? "completed" : o.kind === "aborted" ? "cancelled" : "failed",
+          model: req.model,
+          nodeId: node.id,
+          hostUserId: node.userId,
+          apiKeyId: req.apiKeyId,
+          buyerUserId: req.userId,
+          partial: !done && r.chunkCount > 0,
+          reported,
+          credited,
+          durationMs: r.endedAt - r.startedAt,
+          tps,
+          error: done ? null : describeOutcome(o),
+        },
+        ...price,
       });
-      state.rows++;
 
       if (done) {
         this.registry.recordSuccess(node);
+        // Another host served what this one called invalid: the refusal was the host's fault.
+        if (refusedBy) await this.registry.recordFailure(refusedBy, "refused a request another host served", req.requestId);
         if (tps !== null) await this.verifier.checkThroughput(node, req.model, tps);
         return result("completed", o.finishReason, null);
       }
       if (o.kind === "aborted") return result("client_closed", null, null);
 
-      lastFailure = describeOutcome(o);
+      exclude.add(node.id);
       if (o.kind === "error" && !o.retryable) {
-        log.info("non-retryable job error", { requestId: req.requestId, nodeId: node.id, message: o.message });
-        return result("failed", null, { httpStatus: 400, type: "invalid_request_error", code: "invalid_request", message: o.message });
+        log.info("host refused the request as invalid", { requestId: req.requestId, nodeId: node.id, message: o.message });
+        // A second refusal, or no other host to ask: the request itself is bad. Nobody gets a strike, so a buyer
+        // can't push honest hosts into cooldown by sending them invalid requests.
+        if (refusedBy || attempts >= this.cfg.maxAttempts || !this.registry.pick(req.model, exclude, filter)) return invalidRequest();
+        refusedBy = node;
+        lastFailure = "host refused the request";
+        continue;
       }
 
+      lastFailure = publicOutcome(o);
       log.warn("attempt failed; failing over", {
         requestId: req.requestId,
         nodeId: node.id,
         attempt: attempts,
-        reason: lastFailure,
+        reason: describeOutcome(o),
         deliveredChars: delivered.length,
       });
-      exclude.add(node.id);
       if (!(o.kind === "error" && o.message.startsWith("busy"))) {
-        await this.registry.recordFailure(node, lastFailure, req.requestId);
+        await this.registry.recordFailure(node, describeOutcome(o), req.requestId);
       }
     }
 
@@ -326,6 +383,7 @@ export class Dispatcher {
           type: "requests",
           code: "rate_limit_exceeded",
           message: `Too many requests running at once for this account (limit ${limit}). Retry when one finishes.`,
+          retryAfterSec: RETRY_AFTER_CONCURRENCY_SEC,
         },
       };
     }
@@ -375,4 +433,3 @@ export class Dispatcher {
     return { hold, params: maxTokens === requested ? req.params : { ...req.params, max_tokens: maxTokens } };
   }
 }
-

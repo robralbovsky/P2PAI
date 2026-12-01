@@ -297,6 +297,8 @@ export interface Store {
   getBatchFile(id: string): Promise<BatchFileRecord | null>;
   getBatchFileContent(id: string): Promise<string | null>;
   deleteBatchFile(id: string): Promise<void>;
+  /** Bytes of every batch file (inputs and results) this account has stored now: the storage cap's measure. */
+  batchStorageBytes(userId: string): Promise<number>;
   /** Creates the batch in `in_progress`. */
   createBatch(b: {
     id: string;

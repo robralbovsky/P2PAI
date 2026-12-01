@@ -7,7 +7,7 @@ import type { Registry } from "../nodes/registry";
 import type { AdminApi } from "./admin";
 import type { BatchApi } from "./batches";
 import { foundingSlotsReader } from "./founding";
-import { HttpError, corsHeaders, proxyInfo, sendError, sendJson } from "./http-util";
+import { HttpError, corsHeaders, isPublicApiPath, proxyInfo, sendError, sendHttpError, sendJson } from "./http-util";
 import type { OpenAiApi } from "./openai";
 
 export interface HttpDeps {
@@ -26,6 +26,9 @@ export interface ServerState {
 }
 
 export type HttpServer = Server & { state: ServerState };
+
+/** Retry-After while draining: systemd restarts the orchestrator within a few seconds. */
+export const RESTART_RETRY_AFTER_SEC = 5;
 
 /** `select 1` with a deadline. Returns a generic reason only: driver errors can contain hostnames. */
 export async function checkDb(store: Store, timeoutMs: number): Promise<{ ok: true; latencyMs: number } | { ok: false; error: "timeout" | "unreachable" }> {
@@ -56,7 +59,7 @@ export function createHttpServer(deps: HttpDeps): HttpServer {
   const server = createServer(async (req, res) => {
     const url = new URL(req.url ?? "/", "http://localhost");
     const method = req.method ?? "GET";
-    for (const [k, v] of Object.entries(corsHeaders(req.headers.origin, cfg.corsOrigins))) res.setHeader(k, v);
+    for (const [k, v] of Object.entries(corsHeaders(req.headers.origin, cfg.corsOrigins, isPublicApiPath(url.pathname)))) res.setHeader(k, v);
     try {
       if (method === "OPTIONS") {
         res.writeHead(204);
@@ -92,7 +95,7 @@ export function createHttpServer(deps: HttpDeps): HttpServer {
       }
       if (method === "POST" && url.pathname === "/v1/chat/completions") {
         if (state.draining) {
-          throw new HttpError(503, "Orchestrator is restarting, retry in a few seconds", "server_error", "service_unavailable");
+          throw new HttpError(503, "Orchestrator is restarting, retry in a few seconds", "server_error", "service_unavailable", { retryAfterSec: RESTART_RETRY_AFTER_SEC });
         }
         state.inflight++;
         try {
@@ -105,13 +108,17 @@ export function createHttpServer(deps: HttpDeps): HttpServer {
       if (await admin.handle(req, res, url)) return;
       throw new HttpError(404, `Unknown route ${method} ${url.pathname}`, "invalid_request_error", "not_found");
     } catch (err) {
-      if (err instanceof HttpError) return sendError(res, err.status, err.message, err.type, err.code);
+      if (err instanceof HttpError) {
+        if (!res.headersSent) return sendHttpError(res, err);
+        log.warn("error after the response started", { path: url.pathname, status: err.status, err: err.message });
+        return void res.end();
+      }
       log.error("unhandled request error", {
         path: url.pathname,
         ip: proxyInfo(req, cfg.trustProxy).ip,
         err: err instanceof Error ? err.stack : String(err),
       });
-      if (!res.headersSent) sendError(res, 500, "Internal server error", "server_error");
+      if (!res.headersSent) sendError(res, 500, "Internal server error", "server_error", "internal_error");
       else res.end();
     }
   });

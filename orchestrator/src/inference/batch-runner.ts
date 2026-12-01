@@ -24,7 +24,7 @@ export class BatchRunner {
   constructor(
     private readonly store: Store,
     private readonly openai: OpenAiApi,
-    private readonly cfg: Pick<Config, "batchConcurrency" | "batchMaxRequests" | "batchRetentionMs">,
+    private readonly cfg: Pick<Config, "batchConcurrency" | "batchMaxRequests" | "batchRetentionMs" | "batchMaxStorageBytes">,
     private readonly tickMs = 2_000,
   ) {}
 
@@ -96,6 +96,12 @@ export class BatchRunner {
       }
       if (key.spendLimitMicrocents !== null && key.spentMicrocents >= key.spendLimitMicrocents) {
         return this.finish(b, "failed", [{ code: "key_spend_limit_reached", message: "The API key reached its spend limit; raise it and submit the remaining requests again.", line: b.cursor + 1 }]);
+      }
+      // Results are stored too: stop before the account's files outgrow the storage cap.
+      if ((await this.store.batchStorageBytes(b.userId)) >= this.cfg.batchMaxStorageBytes) {
+        return this.finish(b, "failed", [
+          { code: "storage_limit_exceeded", message: "Batch file storage for this account is full; delete old files and submit the remaining requests again.", line: b.cursor + 1 },
+        ]);
       }
       const lines = await this.input(b);
       const line = lines?.[b.cursor];

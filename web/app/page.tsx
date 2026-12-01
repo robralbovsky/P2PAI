@@ -11,6 +11,7 @@ import {
   TRUSTED_SUFFIX,
   perMillionLabel,
 } from "@p2pai/shared/pricing";
+import { DEFAULT_MAX_CONCURRENT_PER_USER, DEFAULT_RATE_LIMIT_RPM } from "@p2pai/shared/limits";
 import { Card } from "@/components/ui";
 import { ApiSnippets } from "@/components/landing/api-snippets";
 import { GridStatusBar } from "@/components/landing/grid-status";
@@ -77,6 +78,12 @@ export default async function Home() {
               <Check>Automatic mid-stream failover if a host drops</Check>
               <Check>Pick any live model from the grid above</Check>
             </ul>
+            <p className="mt-5 text-sm">
+              <Link href="/docs" className="text-sky-400 hover:underline">
+                Read the API docs
+              </Link>{" "}
+              <span className="text-zinc-500">for limits, errors and what is supported.</span>
+            </p>
           </div>
           <div className="min-w-0 lg:col-span-3">
             <ApiSnippets baseUrl={PUBLIC_API_URL} />
@@ -99,8 +106,9 @@ export default async function Home() {
                 and anything that takes a base URL.
               </>,
               <>
-                <b className="font-medium text-zinc-200">No rate-limit tiers.</b> There are no per-key quotas to request. Requests go to the
-                least-busy verified host and queue briefly at peak.
+                <b className="font-medium text-zinc-200">One published limit for everyone.</b> {DEFAULT_RATE_LIMIT_RPM} requests per minute per key and{" "}
+                {DEFAULT_MAX_CONCURRENT_PER_USER} running at once per account, with <code className="font-mono">Retry-After</code> on every 429. Requests go
+                to the least-busy verified host, and failed requests are free.
               </>,
             ]}
             cta={

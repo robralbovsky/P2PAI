@@ -1,17 +1,18 @@
 // Buyer API Key Dashboard: credit balance + Stripe credit packs, keys, network models, recent requests
 // and spend, curl playground.
 import { STARTER_CREDIT_MICROCENTS, formatUsd } from "@p2pai/shared/pricing";
-import { AutoRefresh, SnippetTabs, SubmitButton } from "@/components/client";
+import Link from "next/link";
+import { AutoRefresh, SnippetTabs } from "@/components/client";
 import { Badge, Card, Empty, Notice, SectionTitle, Stat, fmtInt, td, th, timeAgo } from "@/components/ui";
 import { ORCHESTRATOR_URL } from "@/lib/env";
 import { getModels } from "@/lib/orchestrator";
-import { curlUnix, curlWindowsCmd, pythonSdk } from "@/lib/snippets";
+import { curlUnix, curlWindowsCmd, nodeSdk, pythonSdk } from "@/lib/snippets";
 import { availablePacks } from "@/lib/stripe";
 import { requireUser } from "@/lib/supabase/server";
-import { revokeApiKey } from "./actions";
 import { BuyCreditsPanel } from "./buy-credits-panel";
 import { CreateKeyPanel } from "./create-key-panel";
 import { KeyLimitForm } from "./key-limit-form";
+import { RevokeKeyForm } from "./revoke-key-form";
 
 export const dynamic = "force-dynamic";
 export const metadata = { title: "API dashboard · VRAMGrid" };
@@ -44,7 +45,6 @@ const statusTone = (s: string) => (s === "completed" ? "green" : s === "running"
 export default async function BuyerDashboard({ searchParams }: { searchParams: Promise<{ checkout?: string | string[] }> }) {
   const { supabase } = await requireUser("/buyer");
   const checkout = (await searchParams).checkout;
-  const since = new Date(Date.now() - 30 * 86_400_000).toISOString();
   const [balanceRes, keysRes, recentRes, monthRes, models] = await Promise.all([
     supabase.from("credit_balances").select("balance_microcents").maybeSingle(),
     supabase.from("api_keys").select("id, key_prefix, label, created_at, revoked_at, last_used_at, spend_limit_microcents, spent_microcents").order("created_at", { ascending: false }),
@@ -53,20 +53,17 @@ export default async function BuyerDashboard({ searchParams }: { searchParams: P
       .select("id, api_key_id, model, status, attempts, prompt_tokens, completion_tokens, cost_microcents, error, created_at")
       .order("created_at", { ascending: false })
       .limit(25),
-    // Phase 2: aggregate client-side over the last 30 days (bounded); daily roll-ups come later.
-    supabase.from("requests").select("prompt_tokens, completion_tokens, cost_microcents").gte("created_at", since).limit(5000),
+    // Summed in SQL (008_api_hardening.sql): the Data API returns at most 1000 rows, so summing rows here undercounts.
+    supabase.from("buyer_usage_30d").select("requests, tokens, cost_microcents").maybeSingle(),
     getModels(),
   ]);
-  const error = keysRes.error ?? recentRes.error ?? monthRes.error;
+  const error = keysRes.error ?? recentRes.error;
   const balance = Number((balanceRes.data as { balance_microcents: number } | null)?.balance_microcents ?? 0);
   const keys = (keysRes.data ?? []) as KeyRow[];
   const recent = (recentRes.data ?? []) as RequestRow[];
-  const month = (monthRes.data ?? []) as Pick<RequestRow, "prompt_tokens" | "completion_tokens" | "cost_microcents">[];
   const keyLabel = new Map(keys.map((k) => [k.id, k.label]));
-  const totals = month.reduce(
-    (t, r) => ({ tokens: t.tokens + r.prompt_tokens + r.completion_tokens, cost: t.cost + Number(r.cost_microcents) }),
-    { tokens: 0, cost: 0 },
-  );
+  const month = monthRes.data as { requests: number | string; tokens: number | string; cost_microcents: number | string } | null;
+  const totals = { requests: Number(month?.requests ?? 0), tokens: Number(month?.tokens ?? 0), cost: Number(month?.cost_microcents ?? 0) };
   const activeKeys = keys.filter((k) => !k.revoked_at).length;
   const sampleModel = models?.find((m) => (m.p2p?.available_hosts ?? 1) > 0)?.id ?? models?.[0]?.id ?? "llama3.2:3b";
 
@@ -78,6 +75,7 @@ export default async function BuyerDashboard({ searchParams }: { searchParams: P
       hint: "Paste into Command Prompt. In PowerShell, run `cmd` first (PowerShell mangles the escaped quotes).",
     },
     { label: "Python (openai SDK)", code: pythonSdk(ORCHESTRATOR_URL, sampleModel), hint: "pip install openai, then set P2P_API_KEY." },
+    { label: "Node.js (openai SDK)", code: nodeSdk(ORCHESTRATOR_URL, sampleModel), hint: "npm install openai, set P2P_API_KEY, run as an ES module (.mjs)." },
   ];
 
   return (
@@ -86,7 +84,10 @@ export default async function BuyerDashboard({ searchParams }: { searchParams: P
       <div>
         <h1 className="text-2xl font-semibold tracking-tight">API dashboard</h1>
         <p className="mt-1 text-sm text-zinc-500">
-          OpenAI-compatible endpoint: <code className="font-mono text-zinc-300">{ORCHESTRATOR_URL}/v1</code>
+          OpenAI-compatible endpoint: <code className="font-mono text-zinc-300">{ORCHESTRATOR_URL}/v1</code> ·{" "}
+          <Link href="/docs" className="text-sky-400 hover:underline">
+            API docs
+          </Link>
         </p>
       </div>
 
@@ -109,13 +110,16 @@ export default async function BuyerDashboard({ searchParams }: { searchParams: P
       {balanceRes.error ? (
         <Notice tone="red">Could not load your credit balance: {balanceRes.error.message}. Has supabase/migrations/002_stripe_credits.sql been applied?</Notice>
       ) : null}
+      {monthRes.error ? (
+        <Notice tone="red">Could not load your 30-day usage: {monthRes.error.message}. Has supabase/migrations/008_api_hardening.sql been applied?</Notice>
+      ) : null}
 
       <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-5">
         <Stat label="Credit balance" value={formatUsd(balance)} hint="prepaid" />
         <Stat label="Active keys" value={activeKeys} />
-        <Stat label="Requests (30d)" value={fmtInt(month.length)} />
-        <Stat label="Tokens (30d)" value={fmtInt(totals.tokens)} />
-        <Stat label="Spend (30d)" value={formatUsd(totals.cost)} hint="metered" />
+        <Stat label="Requests (30d)" value={monthRes.error ? "—" : fmtInt(totals.requests)} />
+        <Stat label="Tokens (30d)" value={monthRes.error ? "—" : fmtInt(totals.tokens)} />
+        <Stat label="Spend (30d)" value={monthRes.error ? "—" : formatUsd(totals.cost)} hint="failed requests are free" />
       </div>
 
       <section>
@@ -161,14 +165,7 @@ export default async function BuyerDashboard({ searchParams }: { searchParams: P
                       </td>
                       <td className={td}>{k.revoked_at ? <Badge tone="red">revoked</Badge> : <Badge tone="green">active</Badge>}</td>
                       <td className={`${td} text-right`}>
-                        {!k.revoked_at ? (
-                          <form action={revokeApiKey}>
-                            <input type="hidden" name="id" value={k.id} />
-                            <SubmitButton variant="danger" pendingText="Revoking…">
-                              Revoke
-                            </SubmitButton>
-                          </form>
-                        ) : null}
+                        {!k.revoked_at ? <RevokeKeyForm id={k.id} label={k.label} /> : null}
                       </td>
                     </tr>
                   ))}

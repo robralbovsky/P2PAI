@@ -80,6 +80,28 @@ export function measuredTps(r: AttemptResult, completionTokens: number): number 
   return seconds > 0.05 ? (completionTokens - 1) / seconds : null;
 }
 
+/**
+ * How a failed attempt is described to buyers. Never includes host-supplied text: a host's error message can
+ * carry its LAN addresses and local paths, or anything a dishonest host wants buyers to read.
+ */
+export function publicOutcome(o: AttemptOutcome): string {
+  switch (o.kind) {
+    case "done":
+      return `done (${o.finishReason})`;
+    case "error":
+      return "host error";
+    case "timeout":
+      return o.phase === "first_token" ? "timed out waiting for the first token" : "host stopped streaming";
+    case "disconnect":
+      return "host disconnected";
+    case "send_failed":
+      return "host unreachable";
+    case "aborted":
+      return "cancelled";
+  }
+}
+
+/** Operator-side description (logs, usage_ledger.error, node events): includes the host's own message. */
 export function describeOutcome(o: AttemptOutcome): string {
   switch (o.kind) {
     case "done":

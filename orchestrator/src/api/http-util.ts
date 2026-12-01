@@ -1,7 +1,13 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 
 export class HttpError extends Error {
-  constructor(readonly status: number, message: string, readonly type = "invalid_request_error", readonly code: string | null = null) {
+  constructor(
+    readonly status: number,
+    message: string,
+    readonly type = "invalid_request_error",
+    readonly code: string | null = null,
+    readonly extra: { param?: string | null; retryAfterSec?: number } = {},
+  ) {
     super(message);
   }
 }
@@ -11,6 +17,23 @@ const CORS_BASE = {
   "Access-Control-Allow-Headers": "Authorization, Content-Type, HTTP-Referer, X-Title",
   "Access-Control-Max-Age": "86400",
 };
+
+/**
+ * The OpenAI-compatible API (/v1/*) is open to every browser origin: keys are bearer tokens, never cookies, so
+ * a page on another site can't use a visitor's credentials. Browser SDKs add their own headers (the OpenAI SDK
+ * sends x-stainless-*), so any header is allowed; `*` never covers Authorization, hence it is listed by name.
+ * Retry-After is exposed so browser clients can honour it.
+ */
+const CORS_PUBLIC_API = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
+  "Access-Control-Allow-Headers": "Authorization, Content-Type, *",
+  "Access-Control-Expose-Headers": "Retry-After",
+  "Access-Control-Max-Age": "86400",
+};
+
+/** Paths served with CORS_PUBLIC_API whatever P2P_CORS_ORIGIN says. */
+export const isPublicApiPath = (pathname: string) => pathname === "/v1" || pathname.startsWith("/v1/");
 
 /** P2P_CORS_ORIGIN: comma-separated origins, or "*" (default). Trailing slashes are ignored. */
 export function parseCorsOrigins(raw: string | undefined): string[] {
@@ -26,7 +49,8 @@ export function parseCorsOrigins(raw: string | undefined): string[] {
  * so a wildcard cannot be abused for CSRF). With an allow-list the matching Origin is echoed back;
  * a non-matching browser origin gets no Allow-Origin header and the browser blocks the response.
  */
-export function corsHeaders(origin: string | undefined, allowed: string[]): Record<string, string> {
+export function corsHeaders(origin: string | undefined, allowed: string[], publicApi = false): Record<string, string> {
+  if (publicApi) return { ...CORS_PUBLIC_API };
   if (allowed.includes("*")) return { "Access-Control-Allow-Origin": "*", ...CORS_BASE };
   const headers: Record<string, string> = { Vary: "Origin", ...CORS_BASE };
   if (origin && allowed.includes(origin.replace(/\/+$/, ""))) headers["Access-Control-Allow-Origin"] = origin;
@@ -61,10 +85,22 @@ export function sendJson(res: ServerResponse, status: number, body: unknown, hea
   res.end(data);
 }
 
-/** OpenAI error envelope. */
-export function sendError(res: ServerResponse, status: number, message: string, type = "invalid_request_error", code: string | null = null) {
-  sendJson(res, status, { error: { message, type, param: null, code } });
+/** OpenAI error envelope. Retry-After goes with any error that carries a retry delay (429, 503). */
+export function sendError(
+  res: ServerResponse,
+  status: number,
+  message: string,
+  type = "invalid_request_error",
+  code: string | null = null,
+  extra: { param?: string | null; retryAfterSec?: number } = {},
+) {
+  const headers: Record<string, string> = extra.retryAfterSec ? { "Retry-After": String(Math.max(1, Math.ceil(extra.retryAfterSec))) } : {};
+  sendJson(res, status, errorBody(message, type, code, extra.param ?? null), headers);
 }
+
+export const errorBody = (message: string, type: string, code: string | null, param: string | null = null) => ({ error: { message, type, param, code } });
+
+export const sendHttpError = (res: ServerResponse, err: HttpError) => sendError(res, err.status, err.message, err.type, err.code, err.extra);
 
 export async function readJson(req: IncomingMessage, maxBytes: number): Promise<unknown> {
   const chunks: Buffer[] = [];

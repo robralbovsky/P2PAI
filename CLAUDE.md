@@ -35,8 +35,8 @@ Read it before changing anything; update it when a decision changes.
 | `orchestrator/` | HTTP + WebSocket server. OpenAI-compatible API, host registry, routing, failover, verification benchmarks, token ledger. |
 | `host-agent/`   | CLI run by hosts. Detects hardware, connects **outbound** over WebSocket (no open ports, NAT-safe), reports idle status, runs inference against a local backend. `doctor` subcommand (`src/doctor.ts`): read-only pre-flight check with fixes per failure. |
 | `web/`          | Next.js 16 + Tailwind 4 + Supabase Auth. Landing, Host dashboard, Buyer dashboard. Reads/writes Supabase directly under RLS. The service-role key is used only by the Stripe webhook (`lib/supabase/admin.ts`). |
-| `shared/`       | Wire protocol (zod), key/token generation + hashing (`@p2pai/shared/keys`, server-only), pricing (`@p2pai/shared/pricing`). One source of truth for every workspace. |
-| `supabase/migrations/` | Postgres schema + RLS, numbered and idempotent (`001_init.sql`, `002_stripe_credits.sql`, `003_starter_credits.sql`, `004_credit_spending.sql`, `005_host_earnings.sql`, `006_trusted_hosts_and_batches.sql`, `007_key_spend_limits.sql`), pasted into the Supabase SQL editor in order; the orchestrator never runs DDL. Tests apply every file. |
+| `shared/`       | Wire protocol (zod), key/token generation + hashing (`@p2pai/shared/keys`, server-only), pricing (`@p2pai/shared/pricing`), published API limits (`@p2pai/shared/limits`: orchestrator defaults and the numbers the web quotes). One source of truth for every workspace. |
+| `supabase/migrations/` | Postgres schema + RLS, numbered and idempotent (`001_init.sql`, `002_stripe_credits.sql`, `003_starter_credits.sql`, `004_credit_spending.sql`, `005_host_earnings.sql`, `006_trusted_hosts_and_batches.sql`, `007_key_spend_limits.sql`, `008_api_hardening.sql`), pasted into the Supabase SQL editor in order; the orchestrator never runs DDL. Tests apply every file. |
 
 ### Key decisions (and why)
 1. **TypeScript everywhere (Node ≥ 22.13).** One language, one toolchain, shared protocol types.
@@ -110,9 +110,13 @@ Read it before changing anything; update it when a decision changes.
     `handle_new_user()` (`003_starter_credits.sql`, re-tagged by `004`) in the same transaction as the `auth.users` insert.
     In SQLite dev mode the dev user is seeded with $100 of bought credit (`app.ts`); that is the only other path.
 
-15. **Credits go down per attempt, and only bought credit becomes host payouts.** The dispatcher refuses a request
-    (402 `insufficient_quota`) unless the buyer's balance is > 0, then debits each attempt's cost atomically
-    (`Store.debitCredits`, starter credit first). `credit_balances.promo_microcents` is the starter part of the balance.
+15. **Credits go down once per request, only for an answer, and only bought credit becomes host payouts.** The dispatcher
+    refuses a request (402 `insufficient_quota`) unless the buyer's balance is > 0. Attempts are priced as they end and
+    `Dispatcher.settle()` debits their sum once, atomically, when the request ends (`Store.debitCredits`, starter credit
+    first), then writes the ledger rows. Only `completed` and `client_closed` requests are charged: a `failed` request is
+    free and pays no host, even after partial output. An attempt that produced no text (timeout before the first token,
+    disconnect, "busy", refusal) costs 0, pays 0 and does not consume the prompt charge, so stalling earns nothing.
+    `credit_balances.promo_microcents` is the starter part of the balance.
     `splitDebit` (`shared/src/pricing.ts`) says what paid for a debit (starter / bought / overdraft), and the host is paid
     only the bought share (`payableMicrocents`). Starter credit and overdraft are never paid out, so Sybil signups can't be
     cashed out through a host the same person owns. A buyer routed to a node they own pays 0 and the node earns 0.
@@ -120,8 +124,8 @@ Read it before changing anything; update it when a decision changes.
     (dearest host for the model and route, prompt bounded by bytes, `max_tokens` or `P2P_RESERVE_COMPLETION_TOKENS`) until it
     ends; `available = balance − reserved` (and the key's limit − spent − reserved). If `available` can't pay for the default
     reserve, `max_tokens` is lowered to what it can (finish_reason "length"); below one token → 402. Also 429 above
-    `P2P_MAX_CONCURRENT_PER_USER` running requests (batch exempt) and above `P2P_RATE_LIMIT_RPM` per key (token bucket,
-    `Retry-After`). Buyers can cap each key (`api_keys.spend_limit_microcents`, `007`); `debitCredits` adds to
+    `P2P_MAX_CONCURRENT_PER_USER` running requests (batch exempt) and above `P2P_RATE_LIMIT_RPM` per key (token bucket shared by
+    every POST: chat, file upload, batch create; `OpenAiApi.checkRate`). Buyers can cap each key (`api_keys.spend_limit_microcents`, `007`); `debitCredits` adds to
     `spent_microcents` in the same statement. Reservations are in memory (one orchestrator process).
 
 16. **Revenue levers live in `shared/src/pricing.ts`, priced in one place (`modelPrice` → `routePrice` → `priceAttempt`).**
@@ -159,19 +163,40 @@ Read it before changing anything; update it when a decision changes.
     (one busy host is not an outage), and "recovered" is sent only after an announced outage. Host-supplied text is shown in
     inline code with mentions disabled. Alerts stop before host sockets close on shutdown.
 
+19. **What buyers see is written by us, and every response ends in a shape their client can parse.**
+    - Buyer-facing messages (HTTP errors, the in-stream error event, `requests.error`, batch error lines) come only from
+      `DispatchError` / `publicOutcome()` (`inference/attempt.ts`), never from host text: a host's `job_error` message can name
+      its LAN addresses and local paths, or say anything a dishonest host wants. Raw host text goes to logs, node events and
+      the operator-only `usage_ledger.error` (not granted to app users).
+    - A non-retryable host error gets a second opinion: if another host is free, the request goes there; if that host serves
+      it, the refusing host gets a failure strike; if it refuses too (or none is free), 400 `invalid_request` and no strikes,
+      so a buyer can't cool honest hosts down with bad requests.
+    - Every 429 and 503 carries `Retry-After` (`DispatchError.retryAfterSec` / `HttpError.extra`); errors carry `param`.
+    - Non-streaming requests still running after `P2P_NONSTREAM_KEEPALIVE_MS` commit to 200 and send a newline every 15 s,
+      so Cloudflare's 100 s first-byte limit never produces a 524 HTML page; an error after that is a 200 with an error body.
+    - The response is written before the `requests` row is saved (`OpenAiApi.persist`, failures logged), and a database error
+      inside the dispatcher still ends a started stream with an error event and `data: [DONE]`.
+    - `/v1/models` and routing list only nodes that are verified (with `P2P_REQUIRE_VERIFIED`) and not quarantined;
+      `created` is the model's first-seen time in this process, stable across calls.
+    - `/v1/*` is CORS-open to every origin (bearer keys, no cookies); other routes follow `P2P_CORS_ORIGIN`.
+    - Batch files: per-key rate limit on POSTs and `P2P_BATCH_MAX_STORAGE_BYTES` per account (uploads, batch creation, and
+      the runner before each line), counted by `Store.batchStorageBytes`.
+    - The public reference is `web/app/docs/page.tsx` (limits from `@p2pai/shared/limits`); update it with any API change.
+
 ### Request lifecycle
 1. Buyer sends `POST /v1/chat/completions` with `Authorization: Bearer <api key>` (stored as SHA-256). A `:trusted`
-   suffix restricts routing to vetted nodes. Unknown model → 404; balance ≤ 0 → 402 `insufficient_quota`.
+   suffix restricts routing to vetted nodes. Model no verified host serves → 404; balance ≤ 0 → 402 `insufficient_quota`.
 2. Router picks a node: online, authenticated, verified, idle, not in cooldown/quarantine, has the
    model, has a free slot → least active jobs, then highest measured tok/s. If all are busy, waits up
    to `P2P_QUEUE_TIMEOUT_MS`.
 3. `infer` frame goes to the node; `chunk` frames stream back and are forwarded as SSE.
 4. First-token timeout (cold model load) and inter-token stall timeout guard every attempt.
 5. On disconnect/error/stall: cancel, exclude that node, retry on another with continuation
-   (max `P2P_MAX_ATTEMPTS`). Client disconnect → `cancel` to the node.
-6. Each attempt's cost is debited from the buyer (0 if the node is their own) and the host's payout is limited to the
+   (max `P2P_MAX_ATTEMPTS`); a non-retryable error gets a second opinion (decision 19). Client disconnect → `cancel` to the node.
+6. When the request ends, the attempts' total is debited once if it completed or the client disconnected (0 if it failed,
+   0 for attempts that produced nothing, 0 if the node is their own), and each host's payout is limited to the
    bought-credit share. `usage_ledger` row per attempt (status, credited tokens, cost, payout, buyer + host user ids), plus a
-   node-less row if the request never reached a node; `requests` row updated with buyer-facing totals.
+   node-less row if the request never reached a node; `requests` row updated with buyer-facing totals after the response is sent.
 
 ### Wire protocol (`shared/src/protocol.ts`)
 Agent → orchestrator: `hello`, `status` (heartbeat, every 10 s), `chunk`, `done`, `job_error`.
@@ -218,7 +243,9 @@ from `.env` are seeded as secrets of the user `local-dev`.
 - Small modules, named exports, no classes where a function will do (sessions/stores are fine as
   classes). Comments explain *why*, not *what*.
 - Tests: `node:test` via `tsx --test` (`orchestrator/test`, `host-agent/test`). The e2e test (`orchestrator/test/e2e.test.ts`) spins up a real
-  orchestrator and mock agents and must keep passing (streaming, usage, ledger, failover, auth, `doctor` enrolls nothing).
+  orchestrator and mock agents and must keep passing (streaming, usage, ledger, failover, auth, `doctor` enrolls nothing, failed requests are free,
+  host error text never reaches buyers). Mock triggers (`--mock-stall-trigger`, `--mock-error-trigger`, `--mock-reject-trigger`)
+  simulate bad hosts; `test/openai-api.test.ts` covers the HTTP layer with a stub dispatcher.
 - `doctor` must stay read-only: no `hello` frame, no identity writes, only `127.0.0.1` port probes. Its output is ASCII with
   each command on its own line (pastes into bash, zsh, PowerShell 5.1, cmd); keep `/host` step 3 and its FAQ entry in sync.
 - Run `npm run typecheck && npm test` before considering a change done.
@@ -236,7 +263,7 @@ from `.env` are seeded as secrets of the user `local-dev`.
 | `P2P_JOIN_TOKEN` / `P2P_DEV_JOIN_TOKEN` | — | Dev join token seeded on boot; the agent also reads `P2P_JOIN_TOKEN` |
 | `P2P_DEV_USER_ID` | `local-dev` (SQLite only) | Owner of seeded dev secrets; on Postgres must be a real auth user id, else nothing is seeded |
 | `P2P_ADMIN_TOKEN` | — | Protects `/admin/*` |
-| `P2P_CORS_ORIGIN` | `*` | Comma-separated browser origins allowed by CORS (set to the Vercel URL in prod) |
+| `P2P_CORS_ORIGIN` | `*` | Comma-separated browser origins allowed by CORS on non-API routes (`/health`, `/network/*`, `/admin/*`; set to the Vercel URL in prod). `/v1/*` always allows every origin |
 | `P2P_TRUST_PROXY` | `loopback` | Honour `X-Forwarded-*` / `CF-Connecting-IP`: `loopback` (only from 127.0.0.1/::1), `true`, `false` |
 | `P2P_WS_PING_INTERVAL_MS` | `20000` | Orchestrator → host WS ping (must stay well under Cloudflare's ~100 s idle cutoff) |
 | `P2P_SHUTDOWN_GRACE_MS` | `8000` | SIGTERM: how long in-flight completions may finish |
@@ -246,6 +273,7 @@ from `.env` are seeded as secrets of the user `local-dev`.
 | `P2P_FIRST_TOKEN_TIMEOUT_MS` | `120000` | Allows cold model load |
 | `P2P_STALL_TIMEOUT_MS` | `30000` | Max gap between tokens |
 | `P2P_QUEUE_TIMEOUT_MS` | `30000` | Wait for a free node before 503 |
+| `P2P_NONSTREAM_KEEPALIVE_MS` | `60000` | Non-streaming request still running after this: send 200 + a newline every 15 s (beats Cloudflare's 100 s first-byte limit) |
 | `P2P_REBENCH_INTERVAL_MS` | `21600000` | Re-verify every 6 h |
 | `P2P_ORCHESTRATOR_URL` | `ws://localhost:8787` | Agent: where to connect |
 | `NEXT_PUBLIC_SUPABASE_URL` / `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` | — | `web/.env.local`; anon key also accepted as `NEXT_PUBLIC_SUPABASE_ANON_KEY` |
@@ -254,13 +282,14 @@ from `.env` are seeded as secrets of the user `local-dev`.
 | `NEXT_PUBLIC_HOST_CONTACT_URL` | — | `https://` (Discord invite, booking link) or `mailto:`; the "hands-on setup help" button on `/host`. Unset = no button |
 | `STRIPE_SECRET_KEY` / `STRIPE_WEBHOOK_SECRET` | — | Web (server-only): create Checkout Sessions / verify webhook signatures |
 | `STRIPE_PRICE_5` / `_10` / `_25` / `_50` / `_100` | — | Web (server-only): Stripe Price ids for the one-time credit packs; unset = pack not offered |
-| `P2P_RATE_LIMIT_RPM` | `120` | Requests per minute per API key (0 = off); 429 with `Retry-After` |
+| `P2P_RATE_LIMIT_RPM` | `120` | Requests per minute per API key across every POST (0 = off); 429 with `Retry-After` |
 | `P2P_MAX_CONCURRENT_PER_USER` | `8` | Interactive requests one account may run at once (0 = off); batch work is exempt |
 | `P2P_RESERVE_COMPLETION_TOKENS` | `4096` | Completion tokens reserved for a request without `max_tokens` |
 | `P2P_MODEL_PRICES` | — | JSON, model id → `{"prompt": usd, "completion": usd}` per 1M tokens (multiples of $0.01); overrides size tiers |
 | `P2P_BATCH_MAX_FILE_BYTES` / `P2P_BATCH_MAX_REQUESTS` | `5242880` / `10000` | Batch API input limits |
 | `P2P_BATCH_CONCURRENCY` | `2` | Batches worked on at once (one line at a time each) |
 | `P2P_BATCH_RETENTION_MS` | `604800000` | Batches and batch files are deleted after 7 days (free-tier DB size) |
+| `P2P_BATCH_MAX_STORAGE_BYTES` | `26214400` | Batch files (inputs + results) one account may keep stored (25 MB); 400 `storage_limit_exceeded` above it |
 | `P2P_DISCORD_WEBHOOK_URL` | — | Operator alerts to Discord (`orchestrator/src/alerts.ts`): host verified, founding slot claimed, grid empty / recovered. Unset = off. Secret |
 | `SUPABASE_SERVICE_ROLE_KEY` | — | Web (server-only): used only by the Stripe webhook to call `credit_user_from_stripe()` |
 
@@ -301,6 +330,9 @@ balance enforcement~~ (both done in Phase 3), daily ledger roll-ups (free-tier D
 - ✅ Revenue: $25/$50/$100 packs ($25 featured), host earnings → credit with 25% bonus (`005`), per-model price overrides
   and OpenRouter-style pricing in `/v1/models`, `:trusted` premium route, half-price Batch API (`006`).
   Next: auto top-up (saved card, off-session charge), host vetting flow behind `trust`, batch progress on the dashboard.
+- ✅ API hardening before external traffic (`008_api_hardening.sql`, decision 19): failed requests free, buyer-safe errors,
+  Retry-After, non-streaming keepalive, verified-only catalog, open CORS on `/v1/*`, batch storage cap, `/docs` page,
+  un-revokable keys, 30-day usage view.
 - Web on Vercel Hobby. Stripe Connect Express onboarding for hosts;
   scheduled payout job from the ledger (`MIN_CASH_PAYOUT_MICROCENTS`, holdback for fraud window, minus credit conversions).
   Consider letting Stripe handle pricing for connected accounts (no platform Connect fees) instead of the $2/active-account plan.
