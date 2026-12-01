@@ -3,8 +3,10 @@
 import { STARTER_CREDIT_MICROCENTS, formatUsd } from "@p2pai/shared/pricing";
 import Link from "next/link";
 import { AutoRefresh, SnippetTabs } from "@/components/client";
+import { RateLine } from "@/components/model-rate";
 import { Badge, Card, Empty, Notice, SectionTitle, Stat, fmtInt, td, th, timeAgo } from "@/components/ui";
 import { ORCHESTRATOR_URL } from "@/lib/env";
+import { modelRates } from "@/lib/model-rates";
 import { getModels } from "@/lib/orchestrator";
 import { curlUnix, curlWindowsCmd, nodeSdk, pythonSdk } from "@/lib/snippets";
 import { availablePacks } from "@/lib/stripe";
@@ -87,6 +89,10 @@ export default async function BuyerDashboard({ searchParams }: { searchParams: P
           OpenAI-compatible endpoint: <code className="font-mono text-zinc-300">{ORCHESTRATOR_URL}/v1</code> ·{" "}
           <Link href="/docs" className="text-sky-400 hover:underline">
             API docs
+          </Link>{" "}
+          ·{" "}
+          <Link href="/pricing" className="text-sky-400 hover:underline">
+            Pricing
           </Link>
         </p>
       </div>
@@ -178,7 +184,7 @@ export default async function BuyerDashboard({ searchParams }: { searchParams: P
 
       <section className="grid gap-6 lg:grid-cols-3">
         <div>
-          <SectionTitle title="Models on the network" subtitle="Live from /v1/models" />
+          <SectionTitle title="Models on the network" subtitle="Live from /v1/models, with the rate you are billed" />
           <Card>
             {models === null ? (
               <Empty>Orchestrator unreachable at {ORCHESTRATOR_URL}.</Empty>
@@ -186,17 +192,28 @@ export default async function BuyerDashboard({ searchParams }: { searchParams: P
               <Empty>No hosts connected right now.</Empty>
             ) : (
               <ul className="divide-y divide-zinc-800/60">
-                {models.map((m) => (
-                  <li key={m.id} className="flex items-center justify-between gap-3 px-4 py-3">
-                    <span className="font-mono text-sm text-zinc-200">{m.id}</span>
-                    <Badge tone={(m.p2p?.available_hosts ?? 0) > 0 ? "green" : "amber"}>
-                      {m.p2p?.available_hosts ?? 0}/{m.p2p?.hosts ?? 0} hosts
+                {modelRates(models).map((r) => (
+                  <li key={r.id} className="flex items-start justify-between gap-3 px-4 py-3">
+                    <div className="min-w-0">
+                      <div className="break-all font-mono text-sm text-zinc-200">{r.id}</div>
+                      <div className="mt-1">
+                        <RateLine rate={r} />
+                      </div>
+                    </div>
+                    <Badge tone={r.availableHosts > 0 ? "green" : "amber"}>
+                      {r.availableHosts}/{r.hosts} hosts
                     </Badge>
                   </li>
                 ))}
               </ul>
             )}
           </Card>
+          <p className="mt-2 text-xs text-zinc-500">
+            Input · output per 1M tokens. Failed requests are free.{" "}
+            <Link href="/pricing" className="text-sky-400 hover:underline">
+              Full pricing
+            </Link>
+          </p>
         </div>
         <div className="space-y-4 lg:col-span-2">
           <SectionTitle title="Playground" subtitle="Put one of your keys in P2P_API_KEY, then paste. Pick your OS: cmd needs different quoting." />

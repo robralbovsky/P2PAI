@@ -135,6 +135,9 @@ Read it before changing anything; update it when a decision changes.
 16. **Revenue levers live in `shared/src/pricing.ts`, priced in one place (`modelPrice` → `routePrice` → `priceAttempt`).**
     - Per-model prices: `P2P_MODEL_PRICES` (USD per 1M, parsed in `config.ts`) overrides the size tier for that model id.
       `/v1/models` shows each model's price in OpenRouter's `pricing` format (USD per token strings, the most any host charges).
+      The web never recomputes a model's price: public `/pricing` (rate card from `PRICE_TIERS`) and the `/buyer` model list parse
+      those strings back to µ¢ (`web/lib/model-rates.ts`, `usdPerTokenStringToMicrocents`, `tierForPrice`; a price matching no tier
+      is shown as "custom").
     - Premium route `<model>:trusted` (`parseModelRoute`): only nodes the operator flagged (`POST /admin/nodes/:id/trust`,
       `nodes.trusted`), at `TRUSTED_PRICE_MULTIPLIER` (2x) with `TRUSTED_HOST_SHARE` (70%) to the host.
     - Batch API (`api/batches.ts` + `inference/batch-runner.ts`): OpenAI-compatible `/v1/files` + `/v1/batches`, at

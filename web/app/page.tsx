@@ -148,7 +148,10 @@ export default async function Home() {
           <h2 className="mb-1 text-lg font-semibold">Pricing</h2>
           <p className="mb-4 text-sm text-zinc-500">
             Per 1M tokens, by model size (some community models have their own price, see <code className="font-mono">GET /v1/models</code>). Billed
-            from your prepaid balance.
+            from your prepaid balance.{" "}
+            <Link href="/pricing" className="text-sky-400 hover:underline">
+              Live per-model rates
+            </Link>
           </p>
           <Card className="overflow-x-auto">
             <table className="w-full text-sm">

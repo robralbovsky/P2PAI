@@ -225,8 +225,11 @@ export default async function DocsPage() {
       <Section id="billing" title="Billing">
         <ul className="list-disc space-y-2 pl-5 text-sm text-zinc-400">
           <li>
-            Prices are per token, by model (see <Code>pricing</Code> in <Code>/v1/models</Code>), paid from your prepaid balance. Usage in every response
-            is what you are billed for.
+            Prices are per token, by model (see <Code>pricing</Code> in <Code>/v1/models</Code>, or the rate card and live per-model rates on{" "}
+            <Link href="/pricing" className="text-sky-400 hover:underline">
+              Pricing
+            </Link>
+            ), paid from your prepaid balance. Usage in every response is what you are billed for.
           </li>
           <li>
             <b className="font-medium text-zinc-200">Failed requests are free.</b> A request that ends in an error costs nothing, even if a host

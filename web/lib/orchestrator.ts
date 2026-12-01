@@ -1,9 +1,12 @@
 // Server-side reads of the orchestrator's public endpoints (no auth needed).
 import { ORCHESTRATOR_URL } from "./env";
 
+/** Unvalidated: read rates through modelRates() in lib/model-rates.ts, which parses them. */
 export interface NetworkModel {
   id: string;
-  p2p?: { hosts: number; available_hosts: number };
+  /** OpenRouter format: USD per token, as strings. */
+  pricing?: { prompt: string; completion: string };
+  p2p?: { hosts: number; available_hosts: number; trusted?: boolean };
 }
 
 async function getJson<T>(path: string): Promise<T | null> {

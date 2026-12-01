@@ -34,12 +34,14 @@ export interface PriceTier extends ModelPrice {
   name: "small" | "medium" | "large";
   /** Upper bound on model weight size for this tier (bytes). */
   maxBytes: number;
+  /** Rough parameter count that fits the weight bound, for price lists (tiers are set by weight bytes, not parameters). */
+  paramsHint: string;
 }
 
 export const PRICE_TIERS: PriceTier[] = [
-  { name: "small", maxBytes: 5e9, promptMicrocentsPerToken: 2, completionMicrocentsPerToken: 6 }, // ≤ ~8B @ 4-bit
-  { name: "medium", maxBytes: 20e9, promptMicrocentsPerToken: 8, completionMicrocentsPerToken: 24 }, // ≤ ~32B
-  { name: "large", maxBytes: Infinity, promptMicrocentsPerToken: 20, completionMicrocentsPerToken: 60 },
+  { name: "small", maxBytes: 5e9, paramsHint: "up to ~8B at 4-bit", promptMicrocentsPerToken: 2, completionMicrocentsPerToken: 6 },
+  { name: "medium", maxBytes: 20e9, paramsHint: "~8B to ~32B at 4-bit", promptMicrocentsPerToken: 8, completionMicrocentsPerToken: 24 },
+  { name: "large", maxBytes: Infinity, paramsHint: "over ~32B", promptMicrocentsPerToken: 20, completionMicrocentsPerToken: 60 },
 ];
 
 /** Unknown size (e.g. MLX over HTTP) is billed as medium. */
@@ -78,6 +80,27 @@ export function perMillionUsdToMicrocents(usd: number): number | null {
 /** OpenRouter-style price string: USD per single token, e.g. 6 µ¢ → "0.00000006". */
 export function usdPerTokenString(microcentsPerToken: number): string {
   return (microcentsPerToken / MICROCENTS_PER_USD).toFixed(10).replace(/0+$/, "").replace(/\.$/, "");
+}
+
+/**
+ * Inverse of usdPerTokenString: "0.00000006" → 6 µ¢ per token. Decimal string arithmetic, no float rounding.
+ * Null unless it is a non-negative decimal with at most 8 fractional digits (whole µ¢), so a malformed or
+ * fractional price is never shown as something we bill.
+ */
+export function usdPerTokenStringToMicrocents(usd: string): number | null {
+  const m = /^(\d{1,9})(?:\.(\d{1,10}))?$/.exec(usd);
+  if (!m) return null;
+  const frac = (m[2] ?? "").padEnd(10, "0");
+  if (frac.slice(8) !== "00") return null;
+  return Number(m[1]) * MICROCENTS_PER_USD + Number(frac.slice(0, 8));
+}
+
+/** The size tier whose rates are exactly this price, or null (an operator override in P2P_MODEL_PRICES). */
+export function tierForPrice(p: ModelPrice): PriceTier | null {
+  return (
+    PRICE_TIERS.find((t) => t.promptMicrocentsPerToken === p.promptMicrocentsPerToken && t.completionMicrocentsPerToken === p.completionMicrocentsPerToken) ??
+    null
+  );
 }
 
 // ── Premium route: `<model>:trusted` ──
@@ -185,5 +208,8 @@ export function formatUsd(microcents: number): string {
   return `$${sign}${digits}`;
 }
 
+/** "$0.06": USD per 1M tokens for a per-token µ¢ price (exact: prices are whole µ¢, i.e. whole cents per 1M). */
+export const perMillionUsd = (microcentsPerToken: number) => `$${(microcentsPerToken / 100).toFixed(2)}`;
+
 /** "$0.06 / 1M" style label for a per-token µ¢ price. */
-export const perMillionLabel = (microcentsPerToken: number) => `$${(microcentsPerToken / 100).toFixed(2)} / 1M`;
+export const perMillionLabel = (microcentsPerToken: number) => `${perMillionUsd(microcentsPerToken)} / 1M`;

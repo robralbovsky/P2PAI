@@ -38,6 +38,9 @@ export default async function RootLayout({ children }: { children: React.ReactNo
               <Link href="/buyer" className="hover:text-zinc-100">
                 API
               </Link>
+              <Link href="/pricing" className="hover:text-zinc-100">
+                Pricing
+              </Link>
               <Link href="/docs" className="hover:text-zinc-100">
                 Docs
               </Link>
