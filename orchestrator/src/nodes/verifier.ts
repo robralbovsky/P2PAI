@@ -60,6 +60,28 @@ export function quarantineEligible(sample: Pick<ThroughputSample, "completionTok
   return sample.completionTokens >= QUARANTINE_MIN_COMPLETION_TOKENS && sample.decodeMs >= QUARANTINE_MIN_DECODE_MS;
 }
 
+/**
+ * Nonce echo plus counting to 80: ~180 tokens, so even a node at ~350 tok/s decodes for > 500 ms and the
+ * benchmark is a large enough sample for the physical-ceiling quarantine (QUARANTINE_MIN_*), while a base M1
+ * finishes in a few seconds.
+ */
+export function benchmarkFrame(modelId: string, code: string): InferFrame {
+  return {
+    type: "infer",
+    requestId: newId("bench"),
+    model: modelId,
+    messages: [
+      { role: "system", content: "You are a precise assistant. Follow the instructions exactly." },
+      {
+        role: "user",
+        content: `Write the code ${code} on the first line. On the second line write the numbers from 1 to 80 separated by spaces. Output nothing else.`,
+      },
+    ],
+    params: { temperature: 0, max_tokens: 256, seed: 7 },
+    continuation: null,
+  };
+}
+
 export class Verifier {
   private timer: NodeJS.Timeout | undefined;
   private readonly minTps = Number(process.env.P2P_MIN_TPS ?? 3);
@@ -113,20 +135,7 @@ export class Verifier {
       log.warn("model larger than claimed memory", { nodeId: s.id, model: model.id });
     }
     const code = makeNonce();
-    const frame: InferFrame = {
-      type: "infer",
-      requestId: newId("bench"),
-      model: model.id,
-      messages: [
-        { role: "system", content: "You are a precise assistant. Follow the instructions exactly." },
-        {
-          role: "user",
-          content: `Write the code ${code} on the first line. On the second line write the numbers from 1 to 30 separated by spaces. Output nothing else.`,
-        },
-      ],
-      params: { temperature: 0, max_tokens: 128, seed: 7 },
-      continuation: null,
-    };
+    const frame = benchmarkFrame(model.id, code);
     log.info("benchmark start", { nodeId: s.id, model: model.id });
     const r = await runAttempt(s, frame, {
       firstTokenTimeoutMs: this.cfg.firstTokenTimeoutMs + 60_000,

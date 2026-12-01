@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import type { HardwareInfo, ModelInfo } from "@p2pai/shared";
 import { ceilingTps, chipBandwidthGBps } from "../src/nodes/hardware-profiles";
 import { creditUsage } from "../src/util/tokens";
-import { makeNonce, pickBenchmarkModel, quarantineEligible, throughputSample, Verifier, type ThroughputSample } from "../src/nodes/verifier";
+import { benchmarkFrame, makeNonce, pickBenchmarkModel, QUARANTINE_MIN_COMPLETION_TOKENS, QUARANTINE_MIN_DECODE_MS, quarantineEligible, throughputSample, Verifier, type ThroughputSample } from "../src/nodes/verifier";
 import type { AttemptResult } from "../src/inference/attempt";
 import type { Config } from "../src/config";
 import type { Store } from "../src/db/store";
@@ -80,6 +80,16 @@ describe("verifier benchmark model", () => {
   it("picks the smallest model with real weights, skipping unknown and zero sizes (e.g. Ollama :cloud proxies)", () => {
     const models = [m("big", 9e9), m("gpt-oss:120b-cloud", 0), m("small", 2e9), m("unknown", null)];
     assert.equal(pickBenchmarkModel(models)?.id, "small");
+  });
+
+  it("asks for enough output to be a quarantine-sized sample even on fast hardware", () => {
+    const f = benchmarkFrame("m", "ABCD-EFGH");
+    assert.match(f.messages.at(-1)!.content, /ABCD-EFGH[\s\S]*from 1 to 80/);
+    assert.equal(f.params.max_tokens, 256);
+    // Counting to 80 is ~180 tokens: above the token minimum, and > 500 ms of decode up to ~350 tok/s.
+    const expectedTokens = 180;
+    assert.ok(expectedTokens >= QUARANTINE_MIN_COMPLETION_TOKENS && expectedTokens < f.params.max_tokens!);
+    assert.ok((expectedTokens / 350) * 1000 >= QUARANTINE_MIN_DECODE_MS);
   });
 
   it("falls back to an unsized model only when no sized model exists", () => {
