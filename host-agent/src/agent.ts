@@ -12,6 +12,7 @@ import {
   type AgentFrame,
   parseFrame,
 } from "@p2pai/shared";
+import { OLLAMA_CLOUD_HINT, OllamaBackend } from "./backends/ollama";
 import { BackendError, type Backend } from "./backends/types";
 import { checkAvailability, type IdlePolicy } from "./idle";
 import { loadIdentity, saveIdentity } from "./identity";
@@ -117,7 +118,12 @@ export class HostAgent {
       if (this.opts.modelFilter) models = models.filter((m) => this.opts.modelFilter!.includes(m.id));
       if (this.backendHealthy === false) log.info("backend is back", { backend: this.opts.backend.kind });
       this.backendHealthy = true;
-      if (!models.length) log.warn("backend reports no models", { hint: this.opts.backend.kind === "ollama" ? "ollama pull llama3.2:3b" : "load a model" });
+      if (!models.length) {
+        const b = this.opts.backend;
+        const cloud = b instanceof OllamaBackend ? b.hiddenCloudModels : [];
+        if (cloud.length) log.warn("ollama only has :cloud models, which run on ollama.com; serving none", { skipped: cloud, hint: OLLAMA_CLOUD_HINT });
+        else log.warn("backend reports no models", { hint: b.kind === "ollama" ? "ollama pull llama3.2:3b" : "load a model" });
+      }
       this.setModels(models);
     } catch (err) {
       if (this.backendHealthy !== false) {

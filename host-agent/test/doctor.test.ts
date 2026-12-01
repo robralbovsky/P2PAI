@@ -23,6 +23,7 @@ import {
   errorInfo,
   formatCheck,
   formatSummary,
+  pickBenchmarkModel,
   runDoctor,
 } from "../src/doctor";
 import { normalizeOrchestratorUrl } from "../src/url";
@@ -378,6 +379,59 @@ describe("doctor: enrollment (reads the identity file, never writes it)", () => 
   });
 });
 
+describe("doctor: Ollama :cloud proxies", () => {
+  const tagsServer = (models: unknown[]) =>
+    httpServer((req, res) => {
+      if (req.url === "/api/tags") return json(res, 200, { models });
+      if (req.url === "/api/show") return json(res, 200, { model_info: {} });
+      json(res, 404, {});
+    });
+  const cloud = [
+    { name: "gpt-oss:120b-cloud", size: 384, remote_model: "gpt-oss:120b", remote_host: "https://ollama.com:443" },
+    { name: "glm-4.6:cloud", size: 0 },
+  ];
+
+  it("explains that :cloud tags run on ollama.com when they are the only models", async () => {
+    const srv = await tagsServer(cloud);
+    try {
+      const { result, models } = await checkBackend({ backend: new OllamaBackend(srv.url), modelFilter: null });
+      assert.equal(result.status, "fail");
+      assert.deepEqual(models, []);
+      assert.match(result.summary, /only has :cloud models.*ollama\.com/);
+      assert.match(fixText(result), /run remotely on ollama\.com/);
+      assert.match(fixText(result), /--models/);
+      assert.ok(result.fixes.some((f) => f.run === "ollama pull llama3.2:3b"));
+      assert.deepEqual(result.data?.hiddenCloud, ["gpt-oss:120b-cloud", "glm-4.6:cloud"]);
+      assert.match(result.details.join("\n"), /gpt-oss:120b-cloud .*cloud proxy/);
+    } finally {
+      await close(srv.server);
+    }
+  });
+
+  it("serves local models only by default, and a cloud tag named in --models", async () => {
+    const srv = await tagsServer([...cloud, { name: "llama3.2:3b", size: 2_019_393_189 }]);
+    try {
+      const def = await checkBackend({ backend: new OllamaBackend(srv.url), modelFilter: null });
+      assert.equal(def.result.status, "pass", def.result.summary);
+      assert.deepEqual(def.models.map((m) => m.id), ["llama3.2:3b"]);
+
+      const filter = ["glm-4.6:cloud"];
+      const opted = await checkBackend({ backend: new OllamaBackend(srv.url, filter), modelFilter: filter });
+      assert.equal(opted.result.status, "pass", opted.result.summary);
+      assert.deepEqual(opted.models.map((m) => m.id), ["glm-4.6:cloud"]);
+    } finally {
+      await close(srv.server);
+    }
+  });
+
+  it("benchmarks the smallest model with real weights", () => {
+    assert.equal(pickBenchmarkModel([model("big", 9e9), model("proxy", 0), model("small", 2e9), model("unknown")])!.id, "small");
+    // Only size-less models (e.g. an explicitly listed :cloud tag): still pick one rather than skip.
+    assert.equal(pickBenchmarkModel([model("proxy", 0)])!.id, "proxy");
+    assert.equal(pickBenchmarkModel([]), undefined);
+  });
+});
+
 describe("doctor: throughput benchmark", () => {
   it("measures decode tok/s like the orchestrator: (tokens - 1) / (last - first), TTFT excluded", async () => {
     const clock = { t: 0 };
@@ -386,10 +440,10 @@ describe("doctor: throughput benchmark", () => {
     const r = await checkThroughput({ backend, models: [model("big", 9e9), model("small", 2e9), model("unknown")], nonce: NONCE, now: () => clock.t });
     assert.equal(r.status, "pass", r.summary);
     assert.equal(r.data?.tps, 19 / 1.9);
-    assert.equal(r.summary, "unknown: 10.0 tok/s (minimum 3), 20 tokens, first token 7000 ms");
+    assert.equal(r.summary, "small: 10.0 tok/s (minimum 3), 20 tokens, first token 7000 ms");
     assert.match(r.details.join(), /cold model load/);
-    // Smallest first, like the verifier (unknown size sorts as 0); tiny and deterministic.
-    assert.equal(seen[0]!.model, "unknown");
+    // Smallest model with real weights (unknown/0 size skipped, so no :cloud proxy); tiny and deterministic.
+    assert.equal(seen[0]!.model, "small");
     assert.equal(seen[0]!.params.temperature, 0);
     assert.ok(seen[0]!.params.max_tokens! <= 32);
     assert.match(seen[0]!.messages.at(-1)!.content, /ABCD-EFGH/);

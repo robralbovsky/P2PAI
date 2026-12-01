@@ -4,16 +4,49 @@ import type { ModelInfo } from "@p2pai/shared";
 import { z } from "zod";
 import { type Backend, BackendError, type GenerateRequest, type GenerateResult, httpError, lines, withContinuation } from "./types";
 
-const Tags = z.object({
-  models: z.array(
-    z.object({
-      name: z.string(),
-      size: z.number().optional(),
-      digest: z.string().optional(),
-      details: z.object({ quantization_level: z.string().optional(), family: z.string().optional() }).partial().optional(),
-    }),
-  ),
+const TagEntry = z.object({
+  name: z.string(),
+  size: z.number().optional(),
+  // Set on `:cloud` tags: Ollama forwards those to ollama.com instead of running local weights.
+  remote_host: z.string().nullish(),
+  remote_model: z.string().nullish(),
+  digest: z.string().optional(),
+  details: z.object({ quantization_level: z.string().optional(), family: z.string().optional() }).partial().optional(),
 });
+export type OllamaTag = z.infer<typeof TagEntry>;
+
+const Tags = z.object({ models: z.array(TagEntry) });
+
+/**
+ * Ollama `:cloud` tags (e.g. `gpt-oss:120b-cloud`) are proxies: /api/tags lists them, but every request
+ * is forwarded to ollama.com. They have no local weights (size 0), would fail or skew the bandwidth-based
+ * verification, and are not this machine's hardware selling inference, so they are not discovered by default.
+ */
+export function isOllamaCloudModel(m: Pick<OllamaTag, "name" | "size" | "remote_host" | "remote_model">): boolean {
+  if (m.remote_host || m.remote_model) return true;
+  if (m.size === 0) return true;
+  return /[:-]cloud(:latest)?$/i.test(m.name.trim());
+}
+
+const isChatModel = (m: OllamaTag) => !/embed/i.test(m.name) && m.details?.family !== "bert" && m.details?.family !== "nomic-bert";
+
+/**
+ * Splits /api/tags into what the agent may advertise and the cloud proxies it skipped. `allow` is the
+ * host's explicit --models list: tags named there are kept even when they are cloud proxies.
+ */
+export function selectOllamaModels(tags: OllamaTag[], allow: readonly string[] | null): { local: OllamaTag[]; hiddenCloud: string[] } {
+  const local: OllamaTag[] = [];
+  const hiddenCloud: string[] = [];
+  for (const m of tags.filter(isChatModel)) {
+    if (isOllamaCloudModel(m) && !allow?.includes(m.name)) hiddenCloud.push(m.name);
+    else local.push(m);
+  }
+  return { local, hiddenCloud };
+}
+
+export const OLLAMA_CLOUD_HINT =
+  "Ollama :cloud tags run remotely on ollama.com, not on this machine, so the agent ignores them. " +
+  "Pull a local model (ollama pull llama3.2:3b), or name the cloud tag in --models to serve it anyway.";
 
 const ChatLine = z.object({
   message: z.object({ content: z.string().optional() }).partial().optional(),
@@ -28,7 +61,14 @@ export class OllamaBackend implements Backend {
   readonly kind = "ollama" as const;
   private readonly moeCache = new Map<string, boolean | null>();
 
-  constructor(readonly url = "http://127.0.0.1:11434") {}
+  /** Cloud proxy tags skipped by the last listModels() call (for warnings and `doctor`). */
+  hiddenCloudModels: string[] = [];
+
+  /** `allowModels` = the host's explicit --models list (null: discover every local model). */
+  constructor(
+    readonly url = "http://127.0.0.1:11434",
+    private readonly allowModels: readonly string[] | null = null,
+  ) {}
 
   /** MoE detection via /api/show model_info (expert_count). Cached by digest. */
   private async isMoe(name: string, digest: string | undefined): Promise<boolean | null> {
@@ -52,16 +92,16 @@ export class OllamaBackend implements Backend {
     const res = await fetch(`${this.url}/api/tags`, { signal: AbortSignal.timeout(5000) });
     if (!res.ok) throw await httpError(res, "ollama /api/tags");
     const tags = Tags.parse(await res.json());
+    const { local, hiddenCloud } = selectOllamaModels(tags.models, this.allowModels);
+    this.hiddenCloudModels = hiddenCloud;
     return Promise.all(
-      tags.models
-        .filter((m) => !/embed/i.test(m.name) && m.details?.family !== "bert" && m.details?.family !== "nomic-bert")
-        .map(async (m) => ({
-          id: m.name,
-          backend: this.kind,
-          sizeBytes: m.size ?? null,
-          quantization: m.details?.quantization_level ?? null,
-          moe: await this.isMoe(m.name, m.digest),
-        })),
+      local.map(async (m) => ({
+        id: m.name,
+        backend: this.kind,
+        sizeBytes: m.size ?? null,
+        quantization: m.details?.quantization_level ?? null,
+        moe: await this.isMoe(m.name, m.digest),
+      })),
     );
   }
 

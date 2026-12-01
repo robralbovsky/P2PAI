@@ -41,7 +41,8 @@ Options:
   --backend <kind>         ollama | mlx | vllm | openai-compat | mock           [default ollama]
   --backend-url <url>      Backend base URL (ollama: http://127.0.0.1:11434, mlx/openai-compat: http://127.0.0.1:8080, vllm: http://127.0.0.1:8000)
   --backend-api-key <key>  Bearer key for an openai-compat backend (optional)
-  --models <a,b>           Only serve these model ids (default: all the backend has)
+  --models <a,b>           Only serve these model ids (default: all the backend has; Ollama :cloud
+                           proxy tags are skipped unless listed here)
   --max-concurrency <n>    Parallel jobs                                        [default 1]
   --require-idle <min>     Only accept jobs after <min> minutes without keyboard/mouse input (0 = always) [default 0]
   --allow-battery          Serve while a MacBook is on battery (default: pause)
@@ -88,11 +89,13 @@ if (values.help) {
   process.exit(0);
 }
 
+const modelFilter = values.models ? values.models.split(",").map((s) => s.trim()).filter(Boolean) : null;
+
 function makeBackend(kind: string): Backend {
   const url = values["backend-url"];
   switch (kind) {
     case "ollama":
-      return new OllamaBackend(url ?? process.env.OLLAMA_HOST?.replace(/^(?!https?:\/\/)/, "http://") ?? "http://127.0.0.1:11434");
+      return new OllamaBackend(url ?? process.env.OLLAMA_HOST?.replace(/^(?!https?:\/\/)/, "http://") ?? "http://127.0.0.1:11434", modelFilter);
     case "mlx":
     case "openai-compat":
       return new OpenAiCompatBackend(url ?? "http://127.0.0.1:8080", values["backend-api-key"]);
@@ -133,7 +136,6 @@ try {
 }
 const joinToken = values["join-token"] ?? process.env.P2P_JOIN_TOKEN ?? null;
 const identityFile = values["identity-file"] ?? defaultIdentityFile();
-const modelFilter = values.models ? values.models.split(",").map((s) => s.trim()).filter(Boolean) : null;
 const hardware = await detectHardware();
 const idlePolicy = { requireIdleMinutes: int("require-idle", values["require-idle"], 0), allowBattery: values["allow-battery"]! };
 

@@ -48,7 +48,8 @@ Read it before changing anything; update it when a decision changes.
    `PostgresStore` (`pg`, Supabase Session pooler) when `DATABASE_URL` is set (`db/index.ts`). Both must
    pass the same contract suite (`test/store.test.ts`); the Postgres run uses PGlite (real Postgres in
    WASM) with the actual migration applied, so no Supabase or Docker is needed for tests.
-4. **Backends are plugins** (`host-agent/src/backends/*`): `ollama`, `openai-compat`
+4. **Backends are plugins** (`host-agent/src/backends/*`): `ollama` (its `:cloud` proxy tags, which run on ollama.com, are
+   skipped unless named in `--models`; `doctor` benchmarks the smallest model with size > 0), `openai-compat`
    (mlx_lm.server, LM Studio, llama.cpp server, vLLM; `--backend vllm` = openai-compat on :8000), `mock` (tests/CI).
    Adding CUDA hosts = no protocol change.
 5. **Benchmarks look like normal jobs.** The agent cannot tell a verification probe from paid traffic,

@@ -11,7 +11,7 @@ import { randomInt } from "node:crypto";
 import WebSocket from "ws";
 import { type HardwareInfo, type ModelInfo, toHttpUrl } from "@p2pai/shared";
 import { JOIN_TOKEN_PREFIX } from "@p2pai/shared/keys";
-import { OllamaBackend } from "./backends/ollama";
+import { OLLAMA_CLOUD_HINT, OllamaBackend } from "./backends/ollama";
 import { OpenAiCompatBackend } from "./backends/openai-compat";
 import type { Backend } from "./backends/types";
 import { describeHardware } from "./hardware";
@@ -227,17 +227,29 @@ export async function checkBackend(o: BackendCheckOptions): Promise<{ result: Ch
 
   const served = o.modelFilter ? all.filter((m) => o.modelFilter!.includes(m.id)) : all;
   const missing = o.modelFilter ? o.modelFilter.filter((id) => !all.some((m) => m.id === id)) : [];
-  const details = all.map((m) => `${describeModel(m)}${o.modelFilter && !o.modelFilter.includes(m.id) ? "  [not served: excluded by --models]" : ""}`);
-  const data = { ...base.data, models: all.map((m) => m.id), served: served.map((m) => m.id) };
+  const hiddenCloud = backend instanceof OllamaBackend ? backend.hiddenCloudModels : [];
+  const details = [
+    ...all.map((m) => `${describeModel(m)}${o.modelFilter && !o.modelFilter.includes(m.id) ? "  [not served: excluded by --models]" : ""}`),
+    ...hiddenCloud.map((id) => `${id}  [not served: Ollama cloud proxy, runs on ollama.com; list it in --models to serve it]`),
+  ];
+  const data = { ...base.data, models: all.map((m) => m.id), served: served.map((m) => m.id), ...(hiddenCloud.length ? { hiddenCloud } : {}) };
 
   if (!all.length) {
+    const onlyCloud = hiddenCloud.length > 0;
     return {
       result: result({
         ...base,
         status: "fail",
-        summary: `${backend.kind} is running at ${backend.url} but has no chat models`,
-        fixes:
-          backend.kind === "ollama"
+        summary: onlyCloud
+          ? `${backend.kind} at ${backend.url} only has :cloud models, which run remotely on ollama.com (no local models)`
+          : `${backend.kind} is running at ${backend.url} but has no chat models`,
+        details,
+        fixes: onlyCloud
+          ? [
+              { say: OLLAMA_CLOUD_HINT },
+              { say: "Download a local model (about 2 GB; any chat model works):", run: "ollama pull llama3.2:3b" },
+            ]
+          : backend.kind === "ollama"
             ? [{ say: "Download a model (about 2 GB; any chat model works):", run: "ollama pull llama3.2:3b" }]
             : [{ say: "Load a model into your server (e.g. start it with --model <id>), then run the doctor again." }],
         data,
@@ -518,6 +530,15 @@ export interface ThroughputOptions {
 }
 
 /**
+ * The smallest model with real weights on disk (size > 0), so the cold load is quick and stays under the
+ * first-token timeout. Unknown/zero sizes (e.g. a :cloud proxy named in --models) only as a last resort.
+ */
+export function pickBenchmarkModel(models: readonly ModelInfo[]): ModelInfo | undefined {
+  const local = models.filter((m) => (m.sizeBytes ?? 0) > 0).sort((a, b) => a.sizeBytes! - b.sizeBytes!);
+  return local[0] ?? models[0];
+}
+
+/**
  * A miniature of the orchestrator's verification benchmark: same prompt shape (echo a random code,
  * then count), temperature 0, smallest model; decode speed measured the same way
  * ((completion tokens - 1) / (last token - first token)), so cold-load time does not count.
@@ -526,7 +547,7 @@ export async function checkThroughput(o: ThroughputOptions): Promise<CheckResult
   const minTps = o.minTps ?? DEFAULT_MIN_TPS;
   const now = o.now ?? (() => performance.now());
   const base = { id: "throughput" as const, title: "Throughput" };
-  const model = [...o.models].sort((a, b) => (a.sizeBytes ?? 0) - (b.sizeBytes ?? 0))[0];
+  const model = pickBenchmarkModel(o.models);
   if (!model) return result({ ...base, status: "skip", summary: "skipped: no model to benchmark (fix the model server first)" });
   o.onStart?.(model);
 

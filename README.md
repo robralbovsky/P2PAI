@@ -41,6 +41,9 @@ ollama serve &               # skip this if the Ollama menu-bar app is already r
 ollama pull llama3.2:3b      # ~2 GB; any chat model works
 ```
 
+Ollama `:cloud` tags (e.g. `gpt-oss:120b-cloud`) run remotely on ollama.com, so the agent and `doctor` ignore them unless you
+list them explicitly in `--models`. Pull a local model to sell your own machine's inference.
+
 **Option B: MLX (fastest on Apple Silicon)**
 
 ```bash
@@ -435,7 +438,7 @@ shows two ledger entries. The crashed node is credited only for the 5 tokens it 
 npm run agent -- --help
 npm run agent -- detect                  # print detected chip/RAM/GPU, backend models, idle state
 npm run agent -- --require-idle 5        # only accept jobs after 5 min without keyboard/mouse input
-npm run agent -- --models llama3.2:3b    # serve only specific models
+npm run agent -- --models llama3.2:3b    # serve only specific models (also the only way to serve an Ollama :cloud tag)
 npm run agent -- --max-concurrency 2     # parallel jobs (if RAM allows)
 npm run agent -- --allow-battery         # MacBooks pause on battery by default
 ```
