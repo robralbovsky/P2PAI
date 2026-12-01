@@ -170,11 +170,19 @@ export const payableMicrocents = (payoutMicrocents: number, paidShare: number) =
 
 export const microcentsToUsd = (m: number) => m / MICROCENTS_PER_USD;
 
+/**
+ * "$1.50", or up to 6 decimals below one cent ("$0.0012", "$0.000008") so a host sees a few served
+ * tokens show up instead of "$0.00". Sub-cent amounts are rounded in integer millionths of a dollar
+ * (no float noise) and keep at least 4 decimals. A non-zero amount never prints as zero.
+ */
 export function formatUsd(microcents: number): string {
-  const usd = microcentsToUsd(microcents);
-  if (usd === 0) return "$0.00";
-  if (Math.abs(usd) < 0.01) return `$${usd.toFixed(6)}`;
-  return `$${usd.toFixed(2)}`;
+  if (microcents === 0) return "$0.00";
+  const sign = microcents < 0 ? "-" : "";
+  const millionths = Math.round(Math.abs(microcents) / (MICROCENTS_PER_USD / 1_000_000));
+  if (millionths >= 10_000) return `$${microcentsToUsd(microcents).toFixed(2)}`;
+  if (millionths === 0) return `${sign ? ">" : "<"}$${sign}0.000001`;
+  const digits = (millionths / 1_000_000).toFixed(6).replace(/(\.\d{4}\d*?)0+$/, "$1");
+  return `$${sign}${digits}`;
 }
 
 /** "$0.06 / 1M" style label for a per-token µ¢ price. */

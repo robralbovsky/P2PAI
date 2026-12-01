@@ -55,11 +55,23 @@ interface TokenRow {
 /** "online" flag + a heartbeat-written timestamp: stale rows mean the orchestrator lost track. */
 const ONLINE_GRACE_MS = 3 * 60_000;
 
+const STATUS_HELP = {
+  quarantined:
+    "Paused by automated hardware/throughput verification. Check the reason below or contact support if this is a false positive.",
+  offline: "Host agent is not currently connected.",
+  verified: "Benchmarked and eligible for buyer traffic.",
+  verifying: "Running automated throughput and model verification. Buyer traffic starts once it passes.",
+} as const;
+
 function status(n: NodeRow) {
-  if (n.quarantined) return <Badge tone="red">quarantined</Badge>;
+  if (n.quarantined) return <Badge tone="red" title={STATUS_HELP.quarantined}>quarantined</Badge>;
   const live = n.online && n.last_seen_at && Date.now() - new Date(n.last_seen_at).getTime() < ONLINE_GRACE_MS;
-  if (!live) return <Badge>offline</Badge>;
-  return n.verified ? <Badge tone="green">online · verified</Badge> : <Badge tone="amber">online · verifying</Badge>;
+  if (!live) return <Badge title={STATUS_HELP.offline}>offline</Badge>;
+  return n.verified ? (
+    <Badge tone="green" title={STATUS_HELP.verified}>online · verified</Badge>
+  ) : (
+    <Badge tone="amber" title={STATUS_HELP.verifying}>online · verifying</Badge>
+  );
 }
 
 type SearchParams = Promise<{ converted?: string | string[] }>;

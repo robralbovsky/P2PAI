@@ -150,5 +150,15 @@ describe("pricing", () => {
     assert.equal(formatUsd(0), "$0.00");
     assert.equal(formatUsd(150_000_000), "$1.50");
     assert.equal(formatUsd(300), "$0.000003");
+    assert.equal(formatUsd(800), "$0.000008");
+    assert.equal(formatUsd(120_000), "$0.0012"); // trailing zeros trimmed down to 4 decimals
+    assert.equal(formatUsd(100_000), "$0.0010");
+    assert.equal(formatUsd(1_000), "$0.00001");
+    assert.equal(formatUsd(50), "$0.000001");
+    assert.equal(formatUsd(49), "<$0.000001"); // never "$0.000000" for a non-zero amount
+    assert.equal(formatUsd(999_999), "$0.01"); // rounds into the 2-decimal format, not "$0.0100"
+    assert.equal(formatUsd(1_000_000), "$0.01");
+    assert.equal(formatUsd(-120_000), "$-0.0012");
+    assert.equal(formatUsd(-150_000_000), "$-1.50");
   });
 });

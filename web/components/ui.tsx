@@ -22,8 +22,17 @@ const tones = {
   zinc: "bg-zinc-500/10 text-zinc-400 ring-zinc-500/20",
 } as const;
 
-export function Badge({ tone = "zinc", children }: { tone?: keyof typeof tones; children: ReactNode }) {
-  return <span className={`inline-flex items-center rounded-md px-2 py-0.5 text-xs font-medium ring-1 ring-inset ${tones[tone]}`}>{children}</span>;
+/** `title` shows on hover; screen readers get the same text, since they don't announce `title` reliably. */
+export function Badge({ tone = "zinc", title, children }: { tone?: keyof typeof tones; title?: string; children: ReactNode }) {
+  return (
+    <span
+      title={title}
+      className={`inline-flex items-center rounded-md px-2 py-0.5 text-xs font-medium ring-1 ring-inset ${tones[tone]}${title ? " cursor-help" : ""}`}
+    >
+      {children}
+      {title ? <span className="sr-only">: {title}</span> : null}
+    </span>
+  );
 }
 
 export function SectionTitle({ title, subtitle, action }: { title: string; subtitle?: string; action?: ReactNode }) {
