@@ -8,7 +8,7 @@ import type { InferFrame, ModelInfo } from "@p2pai/shared";
 import type { NodeVerifiedEvent } from "../alerts";
 import type { Config } from "../config";
 import type { Store } from "../db/store";
-import { measuredTps, runAttempt, describeOutcome } from "../inference/attempt";
+import { measuredTps, runAttempt, describeOutcome, type AttemptResult } from "../inference/attempt";
 import { log } from "../log";
 import { newId } from "../util/ids";
 import { creditUsage } from "../util/tokens";
@@ -32,6 +32,32 @@ export function makeNonce(): string {
 export function pickBenchmarkModel<M extends Pick<ModelInfo, "sizeBytes">>(models: readonly M[]): M | undefined {
   const local = models.filter((m) => (m.sizeBytes ?? 0) > 0).sort((a, b) => a.sizeBytes! - b.sizeBytes!);
   return local[0] ?? models[0];
+}
+
+/**
+ * Short bursts are too noisy to accuse a host of lying: WebSocket chunk coalescing and timer granularity can
+ * squeeze a 10-token answer into a few ms and spike measured tok/s far above anything real. The physical-ceiling
+ * quarantine only fires on a sample this large; smaller ones still update the node's throughput estimate.
+ */
+export const QUARANTINE_MIN_COMPLETION_TOKENS = 32;
+export const QUARANTINE_MIN_DECODE_MS = 500;
+
+export interface ThroughputSample {
+  tps: number;
+  completionTokens: number;
+  /** `(lastTokenAt ?? endedAt) - firstTokenAt`, measured by the orchestrator. */
+  decodeMs: number;
+}
+
+/** Build a sample from an attempt; null when there is no throughput to judge. */
+export function throughputSample(r: AttemptResult, completionTokens: number): ThroughputSample | null {
+  const tps = measuredTps(r, completionTokens);
+  if (tps === null || r.firstTokenAt === null) return null;
+  return { tps, completionTokens, decodeMs: (r.lastTokenAt ?? r.endedAt) - r.firstTokenAt };
+}
+
+export function quarantineEligible(sample: Pick<ThroughputSample, "completionTokens" | "decodeMs">): boolean {
+  return sample.completionTokens >= QUARANTINE_MIN_COMPLETION_TOKENS && sample.decodeMs >= QUARANTINE_MIN_DECODE_MS;
 }
 
 export class Verifier {
@@ -64,10 +90,11 @@ export class Verifier {
   }
 
   /** Returns false if the node got quarantined. */
-  async checkThroughput(s: NodeSession, modelId: string, tps: number): Promise<boolean> {
+  async checkThroughput(s: NodeSession, modelId: string, sample: ThroughputSample): Promise<boolean> {
+    const { tps } = sample;
     const model = s.model(modelId);
     const ceiling = ceilingTps(s.hardware, model);
-    if (ceiling !== null && tps > ceiling * this.cfg.spoofTolerance) {
+    if (ceiling !== null && tps > ceiling * this.cfg.spoofTolerance && quarantineEligible(sample)) {
       await this.registry.quarantine(
         s,
         `measured ${tps.toFixed(1)} tok/s on ${modelId} exceeds physical ceiling ${ceiling.toFixed(1)} tok/s for claimed ${s.hardware.chip}`,
@@ -124,7 +151,8 @@ export class Verifier {
       deliveredText: r.text,
       chunkCount: r.chunkCount,
     });
-    const tps = measuredTps(r, credited.completionTokens);
+    const sample = throughputSample(r, credited.completionTokens);
+    const tps = sample?.tps ?? null;
     const ceiling = ceilingTps(s.hardware, model);
     const ttftMs = r.firstTokenAt === null ? null : r.firstTokenAt - r.startedAt;
 
@@ -155,7 +183,7 @@ export class Verifier {
     });
     await this.store.addBenchmark({ nodeId: s.id, model: model.id, passed, reason, tps, ttftMs, ceilingTps: ceiling });
 
-    if (passed && tps !== null && !(await this.checkThroughput(s, model.id, tps))) return;
+    if (passed && sample !== null && !(await this.checkThroughput(s, model.id, sample))) return;
 
     if (passed) {
       const wasVerified = s.verified; // from the DB on reconnect, so a known host coming back is not "new"

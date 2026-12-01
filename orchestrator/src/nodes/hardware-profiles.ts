@@ -40,13 +40,32 @@ export function chipBandwidthGBps(hw: HardwareInfo | null): number | null {
   return typeof p.bandwidth === "function" ? p.bandwidth(hw.gpuCores) : p.bandwidth;
 }
 
+/**
+ * Gemma 4 E2B / E4B keep most of their file in Per-Layer Embedding (PLE) tables: per token only a few rows
+ * of each table are read, not the whole thing, so the file size overstates the bytes streamed per step ~3x
+ * and `bandwidth / size` would quarantine honest hosts (e.g. `gemma4:e4b-mlx` at ~40–60 tok/s on an M1 Pro).
+ * Their dense per-step weights are capped here instead. Matches `gemma4:e4b`, `gemma4:e4b-mlx`, `gemma-4-e2b-it`.
+ */
+const PLE_DENSE_GB: ReadonlyArray<{ match: RegExp; denseGB: number }> = [
+  { match: /gemma-?4[:_-]e2b/i, denseGB: 2.5 },
+  { match: /gemma-?4[:_-]e4b/i, denseGB: 3.5 },
+];
+
+/** GB of weights streamed per decoded token: the file size, except for models whose file is mostly lookup tables. */
+export function denseWeightGB(model: ModelInfo): number | null {
+  if (!model.sizeBytes) return null;
+  const gb = model.sizeBytes / 1e9;
+  const ple = PLE_DENSE_GB.find((x) => x.match.test(model.id));
+  return ple ? Math.min(gb, ple.denseGB) : gb;
+}
+
 /** Physical decode ceiling in tok/s for a dense model on the claimed chip, or null if unknown. */
 export function ceilingTps(hw: HardwareInfo | null, model: ModelInfo | undefined): number | null {
   if (!model?.sizeBytes || model.moe !== false) return null;
   const bw = chipBandwidthGBps(hw);
   if (bw === null) return null;
-  const gb = model.sizeBytes / 1e9;
-  return gb > 0.05 ? bw / gb : null;
+  const gb = denseWeightGB(model);
+  return gb !== null && gb > 0.05 ? bw / gb : null;
 }
 
 /** Unified-memory sanity: the model must fit in claimed RAM (with OS headroom). */

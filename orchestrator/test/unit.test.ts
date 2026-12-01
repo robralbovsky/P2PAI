@@ -3,7 +3,12 @@ import assert from "node:assert/strict";
 import type { HardwareInfo, ModelInfo } from "@p2pai/shared";
 import { ceilingTps, chipBandwidthGBps } from "../src/nodes/hardware-profiles";
 import { creditUsage } from "../src/util/tokens";
-import { makeNonce, pickBenchmarkModel } from "../src/nodes/verifier";
+import { makeNonce, pickBenchmarkModel, quarantineEligible, throughputSample, Verifier, type ThroughputSample } from "../src/nodes/verifier";
+import type { AttemptResult } from "../src/inference/attempt";
+import type { Config } from "../src/config";
+import type { Store } from "../src/db/store";
+import type { Registry } from "../src/nodes/registry";
+import type { NodeSession } from "../src/nodes/session";
 
 const mac = (chip: string, gpuCores: number | null = null): HardwareInfo => ({
   platform: "darwin",
@@ -82,3 +87,73 @@ describe("verifier benchmark model", () => {
     assert.equal(pickBenchmarkModel([]), undefined);
   });
 });
+
+describe("Gemma 4 E2B / E4B (Per-Layer Embeddings)", () => {
+  const gemma = (id: string, sizeGB: number): ModelInfo => ({ ...model(sizeGB), id });
+
+  it("caps the dense weight size so PLE tables don't lower the ceiling", () => {
+    // gemma4:e4b-mlx is ~9.6 GB on disk; only ~3.5 GB is streamed per token.
+    assert.equal(ceilingTps(mac("Apple M1 Pro"), gemma("gemma4:e4b-mlx", 9.6)), 200 / 3.5);
+    assert.equal(ceilingTps(mac("Apple M1 Pro"), gemma("GEMMA4:E2B", 7.2)), 200 / 2.5);
+    assert.equal(ceilingTps(mac("Apple M1 Pro"), gemma("mlx-community/gemma-4-e4b-it-4bit", 9.6)), 200 / 3.5);
+    // Smaller files than the cap keep their real size; other Gemma 4 sizes are dense as usual.
+    assert.equal(ceilingTps(mac("Apple M1 Pro"), gemma("gemma4:e2b-q2", 2)), 100);
+    assert.equal(ceilingTps(mac("Apple M1 Pro"), gemma("gemma4:27b", 10)), 20);
+  });
+
+  it("does not quarantine gemma4:e4b-mlx at ~41 tok/s on an M1 Pro", async () => {
+    const { verifier, node, quarantined } = harness(mac("Apple M1 Pro"), gemma("gemma4:e4b-mlx", 9.6));
+    assert.equal(await verifier.checkThroughput(node, "gemma4:e4b-mlx", { tps: 41, completionTokens: 200, decodeMs: 4850 }), true);
+    assert.equal(await verifier.checkThroughput(node, "gemma4:e4b-mlx", { tps: 60, completionTokens: 300, decodeMs: 5000 }), true);
+    assert.deepEqual(quarantined, []);
+  });
+});
+
+describe("passive throughput quarantine: minimum sample", () => {
+  it("needs >= 32 completion tokens and a >= 500 ms decode span", () => {
+    assert.equal(quarantineEligible({ completionTokens: 31, decodeMs: 5000 }), false);
+    assert.equal(quarantineEligible({ completionTokens: 500, decodeMs: 499 }), false);
+    assert.equal(quarantineEligible({ completionTokens: 32, decodeMs: 500 }), true);
+  });
+
+  it("measures the decode span from the first token to the last (or the end of the attempt)", () => {
+    const r = (lastTokenAt: number | null): AttemptResult => ({
+      outcome: { kind: "disconnect" },
+      text: "",
+      chunkCount: 10,
+      startedAt: 0,
+      firstTokenAt: 1000,
+      lastTokenAt,
+      endedAt: 3000,
+    } as AttemptResult);
+    assert.equal(throughputSample(r(1500), 40)?.decodeMs, 500);
+    assert.equal(throughputSample(r(1500), 5), null, "too few tokens to measure");
+  });
+
+  it("short bursts above the ceiling update tok/s but never quarantine", async () => {
+    // M2 + 2 GB dense model: ceiling 50 tok/s, quarantine above 75.
+    const { verifier, node, quarantined } = harness(mac("Apple M2"), model(2));
+    const burst = (s: Partial<ThroughputSample>) => verifier.checkThroughput(node, "m", { tps: 900, completionTokens: 12, decodeMs: 12, ...s });
+    assert.equal(await burst({}), true);
+    assert.equal(await burst({ completionTokens: 31, decodeMs: 2000 }), true);
+    assert.equal(await burst({ completionTokens: 400, decodeMs: 450 }), true);
+    assert.deepEqual(quarantined, []);
+    assert.ok(node.tps.m !== undefined);
+  });
+
+  it("still quarantines a dense model sustained above the ceiling", async () => {
+    const { verifier, node, quarantined } = harness(mac("Apple M2"), model(2));
+    assert.equal(await verifier.checkThroughput(node, "m", { tps: 200, completionTokens: 32, decodeMs: 500 }), false);
+    assert.equal(quarantined.length, 1);
+    assert.match(quarantined[0]!, /exceeds physical ceiling 50\.0 tok\/s/);
+  });
+});
+
+function harness(hardware: HardwareInfo, m: ModelInfo) {
+  const quarantined: string[] = [];
+  const node = { id: "n1", hardware, tps: {} as Record<string, number>, model: (id: string) => (id === m.id ? m : undefined) } as unknown as NodeSession;
+  const registry = { quarantine: async (_s: NodeSession, reason: string) => void quarantined.push(reason) } as unknown as Registry;
+  const store = { setNodeTps: async () => {} } as unknown as Store;
+  const verifier = new Verifier(store, registry, { spoofTolerance: 1.5 } as Config);
+  return { verifier, node, quarantined };
+}

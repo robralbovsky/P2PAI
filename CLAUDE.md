@@ -57,7 +57,10 @@ Read it before changing anything; update it when a decision changes.
 6. **Physics-based anti-spoofing.** Decode speed is bounded by memory bandwidth:
    `max tok/s ≈ bandwidth_GBps / model_size_GB`. The orchestrator measures tok/s itself (wall-clock,
    server side) on every job and benchmark and compares it to the ceiling for the *claimed* chip. A
-   node faster than physically possible for its claimed hardware is quarantined. A node that cannot
+   node faster than physically possible for its claimed hardware is quarantined, but only on a sample of
+   ≥ 32 completion tokens over ≥ 500 ms of decode (shorter bursts are skewed by chunk coalescing; they still update
+   tok/s). Gemma 4 E2B/E4B count as 2.5/3.5 GB of dense weights (their file is mostly Per-Layer Embedding tables,
+   `denseWeightGB` in `nodes/hardware-profiles.ts`). A node that cannot
    echo a random nonce is not running a real model and fails verification.
 7. **Orchestrator-verified usage.** Token counts reported by hosts are capped by what the
    orchestrator can independently bound (UTF-8 bytes delivered, prompt bytes). Hosts cannot inflate

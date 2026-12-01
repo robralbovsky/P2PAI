@@ -21,9 +21,9 @@ import type { Store, UsageEntryInput } from "../db/store";
 import { log } from "../log";
 import type { Registry } from "../nodes/registry";
 import type { NodeSession } from "../nodes/session";
-import type { Verifier } from "../nodes/verifier";
+import { throughputSample, type Verifier } from "../nodes/verifier";
 import { creditUsage, promptTokenCap } from "../util/tokens";
-import { describeOutcome, measuredTps, publicOutcome, runAttempt } from "./attempt";
+import { describeOutcome, publicOutcome, runAttempt } from "./attempt";
 import { type Reservation, SpendGuard } from "./spend-guard";
 
 export interface CompletionRequest {
@@ -287,7 +287,8 @@ export class Dispatcher {
       const billPrompt = !empty && promptTokens === null;
       if (!empty) promptTokens ??= credited.promptTokens;
       completionTokens += credited.completionTokens;
-      const tps = measuredTps(r, credited.completionTokens);
+      const sample = throughputSample(r, credited.completionTokens);
+      const tps = sample?.tps ?? null;
       // A buyer's own machine serves them for free and earns nothing: no money moves, so there is
       // nothing to farm, and a host can try its own machine through the API.
       const selfServed = node.userId !== null && node.userId === buyer;
@@ -323,7 +324,7 @@ export class Dispatcher {
         this.registry.recordSuccess(node);
         // Another host served what this one called invalid: the refusal was the host's fault.
         if (refusedBy) await this.registry.recordFailure(refusedBy, "refused a request another host served", req.requestId);
-        if (tps !== null) await this.verifier.checkThroughput(node, req.model, tps);
+        if (sample !== null) await this.verifier.checkThroughput(node, req.model, sample);
         return result("completed", o.finishReason, null);
       }
       if (o.kind === "aborted") return result("client_closed", null, null);
