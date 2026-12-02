@@ -43,10 +43,10 @@ let run: Run = async () => completed("unused");
 const dispatcher = { run: (req: CompletionRequest, sink: CompletionSink, signal: AbortSignal) => run(req, sink, signal) } as unknown as Dispatcher;
 
 function completed(text: string): CompletionResult {
-  return { status: "completed", text, finishReason: "stop", usage: { promptTokens: 3, completionTokens: 2 }, costMicrocents: 100, attempts: 1, nodes: ["n1"], error: null };
+  return { status: "completed", text, toolCalls: [], finishReason: "stop", usage: { promptTokens: 3, completionTokens: 2 }, costMicrocents: 100, attempts: 1, nodes: ["n1"], error: null };
 }
 function failed(error: DispatchError): CompletionResult {
-  return { status: "failed", text: "", finishReason: null, usage: { promptTokens: 0, completionTokens: 0 }, costMicrocents: 0, attempts: 0, nodes: [], error };
+  return { status: "failed", text: "", toolCalls: [], finishReason: null, usage: { promptTokens: 0, completionTokens: 0 }, costMicrocents: 0, attempts: 0, nodes: [], error };
 }
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 

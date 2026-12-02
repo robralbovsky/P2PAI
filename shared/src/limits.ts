@@ -11,3 +11,11 @@ export const DEFAULT_BATCH_MAX_REQUESTS = 10_000;
 export const DEFAULT_BATCH_MAX_STORAGE_BYTES = 25 * 1024 * 1024;
 /** Batch files and finished batches are deleted after this long. */
 export const DEFAULT_BATCH_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+/** Chat completions with tools: most function tools in one request (OpenAI's limit) and their total size as JSON. */
+export const MAX_TOOLS = 128;
+export const MAX_TOOLS_JSON_BYTES = 512 * 1024;
+/**
+ * Requests that offer tools: how long a host may go quiet before it is failed over (first token included). Ollama
+ * sends a tool call only once it is complete, so a long call (a whole file as an argument) is silent while it runs.
+ */
+export const DEFAULT_TOOL_CALL_TIMEOUT_MS = 180_000;

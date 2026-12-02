@@ -1,6 +1,6 @@
 // Run one job on one node with first-token and stall timeouts. Always resolves (never rejects),
 // always cleans up its timers, and cancels the job on the node on every non-success path.
-import type { FinishReason, InferFrame, Usage } from "@p2pai/shared";
+import type { FinishReason, InferFrame, ToolCallDelta, Usage } from "@p2pai/shared";
 import type { NodeSession } from "../nodes/session";
 
 export type AttemptOutcome =
@@ -24,7 +24,17 @@ export interface AttemptResult {
 export function runAttempt(
   node: NodeSession,
   frame: InferFrame,
-  opts: { firstTokenTimeoutMs: number; stallTimeoutMs: number; signal: AbortSignal; onChunk?: (text: string) => void },
+  opts: {
+    firstTokenTimeoutMs: number;
+    stallTimeoutMs: number;
+    signal: AbortSignal;
+    onChunk?: (text: string) => void;
+    /**
+     * Tool-call deltas, for jobs sent with tools. Returns why the deltas break the protocol (the job is cancelled
+     * and the attempt fails as a host error), or null. Without it, any tool call is a protocol error.
+     */
+    onToolCalls?: (deltas: ToolCallDelta[]) => string | null;
+  },
 ): Promise<AttemptResult> {
   const startedAt = Date.now();
   let text = "";
@@ -55,15 +65,22 @@ export function runAttempt(
     arm(opts.firstTokenTimeoutMs, "first_token");
 
     const ok = node.startJob(frame, {
-      onChunk(content) {
-        if (settled || content.length === 0) return;
+      onChunk(content, toolCalls) {
+        if (settled || (content.length === 0 && !toolCalls?.length)) return;
         const t = Date.now();
         firstTokenAt ??= t;
         lastTokenAt = t;
         chunkCount++;
         text += content;
         arm(opts.stallTimeoutMs, "stall");
-        opts.onChunk?.(content);
+        if (content) opts.onChunk?.(content);
+        if (toolCalls?.length) {
+          const bad = opts.onToolCalls ? opts.onToolCalls(toolCalls) : "tool calls on a job sent without tools";
+          if (bad) {
+            node.cancelJob(frame.requestId);
+            finish({ kind: "error", message: `protocol: ${bad}`, retryable: true });
+          }
+        }
       },
       onDone: (finishReason, usage) => finish({ kind: "done", finishReason, usage }),
       onError: (message, retryable) => finish({ kind: "error", message, retryable }),

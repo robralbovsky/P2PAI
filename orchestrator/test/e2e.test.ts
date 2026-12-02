@@ -1,5 +1,5 @@
 // End-to-end: real orchestrator process + real host-agent processes (mock backend).
-// Covers auth, /v1/models, streaming + usage, non-stream, ledger, mid-stream host crash failover, and
+// Covers auth, /v1/models, streaming + usage, non-stream, ledger, mid-stream host crash failover, tool calling, and
 // credit: 402 at zero, starter credit is never paid out, a buyer's own machine serves them for free.
 import { type ChildProcess, spawn } from "node:child_process";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
@@ -55,8 +55,9 @@ function start(name: string, cwd: string, args: string[], env: Record<string, st
 }
 
 /**
- * Every mock host fails prompts containing FAIL_ME (retryable, with a LAN address in the text) and refuses
- * REJECT_ALL as invalid. `extra` comes last, so a node can override a trigger (parseArgs keeps the last value).
+ * Every mock host fails prompts containing FAIL_ME (retryable, with a LAN address in the text), refuses
+ * REJECT_ALL as invalid and calls the offered tools on TOOL_ME. `extra` comes last, so a node can override a trigger
+ * (parseArgs keeps the last value).
  */
 function startAgent(name: string, extra: string[] = [], joinToken = hostJoin) {
   const port = new URL(base).port;
@@ -69,6 +70,7 @@ function startAgent(name: string, extra: string[] = [], joinToken = hostJoin) {
     "--identity-file", path.join(tmp, `${name}.json`),
     "--mock-error-trigger", "FAIL_ME",
     "--mock-reject-trigger", "REJECT_ALL",
+    "--mock-tool-trigger", "TOOL_ME",
     ...extra,
   ]);
 }
@@ -130,8 +132,32 @@ function parseSse(text: string) {
   const done = events.at(-1) === "data: [DONE]";
   const chunks = events.filter((e) => e !== "data: [DONE]").map((e) => JSON.parse(e.slice(6)));
   const content = chunks.map((c) => c.choices?.[0]?.delta?.content ?? "").join("");
-  return { done, chunks, content };
+  const toolDeltas: any[] = chunks.flatMap((c) => c.choices?.[0]?.delta?.tool_calls ?? []);
+  return { done, chunks, content, toolDeltas };
 }
+
+/** Stream deltas → finished calls, the way the OpenAI SDKs accumulate them: the first delta of a call has its id. */
+function assembleToolCalls(deltas: any[]) {
+  const calls: any[] = [];
+  for (const d of deltas) {
+    if (d.id) calls[d.index] = { id: d.id, type: d.type, function: { name: d.function.name, arguments: d.function.arguments ?? "" } };
+    else calls[d.index].function.arguments += d.function.arguments ?? "";
+  }
+  return calls;
+}
+
+const TOOLS = [
+  {
+    type: "function",
+    function: {
+      name: "get_weather",
+      description: "Current weather in a city",
+      parameters: { type: "object", properties: { city: { type: "string" } }, required: ["city"] },
+      strict: false,
+    },
+  },
+  { type: "function", function: { name: "get_time", parameters: { type: "object", properties: {} } } },
+];
 
 describe("p2pai end-to-end", () => {
   before(async () => {
@@ -240,8 +266,12 @@ describe("p2pai end-to-end", () => {
   });
 
   it("400s unsupported features", async () => {
-    const res = await chat({ model: "mock-echo", tools: [{ type: "function" }], messages: [{ role: "user", content: "hi" }] });
+    const res = await chat({ model: "mock-echo", functions: [{ name: "f", parameters: {} }], messages: [{ role: "user", content: "hi" }] });
     assert.equal(res.status, 400);
+    assert.deepEqual(((await res.json()) as any).error.param, "functions", "legacy function calling points to tools");
+    const custom = await chat({ model: "mock-echo", tools: [{ type: "custom", custom: { name: "x" } }], messages: [{ role: "user", content: "hi" }] });
+    assert.equal(custom.status, 400);
+    assert.equal(((await custom.json()) as any).error.param, "tools.0.type");
     const lp = await chat({ model: "mock-echo", logprobs: true, messages: [{ role: "user", content: "hi" }] });
     assert.equal(lp.status, 400);
     assert.equal(((await lp.json()) as any).error.param, "logprobs");
@@ -295,6 +325,164 @@ describe("p2pai end-to-end", () => {
     const body: any = await res.json();
     assert.equal(body.choices[0].message.content, "Echo: a b");
     assert.equal(body.choices[0].finish_reason, "length");
+  });
+
+  // ── Tool calling (node-a is the only host so far; mock hosts call the offered tools on TOOL_ME) ──
+
+  it("streams tool calls as delta.tool_calls chunks, ending with finish_reason tool_calls", async () => {
+    const prompt = "TOOL_ME weather in Paris";
+    const res = await chat({ model: "mock-echo", stream: true, stream_options: { include_usage: true }, tools: TOOLS, messages: [{ role: "user", content: prompt }] });
+    assert.equal(res.status, 200);
+    const { done, chunks, content, toolDeltas } = parseSse(await res.text());
+    assert.ok(done, "ends with [DONE]");
+    assert.equal(content, "", "the answer is only tool calls");
+    assert.ok(chunks.every((c) => (c.choices?.[0]?.delta?.tool_calls?.length ?? 1) === 1), "one call delta per chunk");
+    // The first delta of each call has id, type and name; the rest only append arguments.
+    assert.deepEqual(toolDeltas.filter((d) => d.id).map((d) => [d.index, d.type, d.function.name]), [[0, "function", "get_weather"], [1, "function", "get_time"]]);
+    assert.ok(toolDeltas.filter((d) => !d.id).every((d) => d.type === undefined && d.function.name === undefined && d.function.arguments.length > 0));
+    const calls = assembleToolCalls(toolDeltas);
+    assert.deepEqual(calls.map((c) => [c.function.name, JSON.parse(c.function.arguments)]), [["get_weather", { text: prompt, n: 0 }], ["get_time", { text: prompt, n: 1 }]]);
+    assert.ok(calls.every((c) => /^call_[0-9a-f]{24}$/.test(c.id)), "ids minted by the orchestrator");
+    assert.notEqual(calls[0].id, calls[1].id);
+    assert.equal(chunks.at(-2).choices[0].finish_reason, "tool_calls");
+    const usage = chunks.at(-1).usage;
+    assert.equal(usage.completion_tokens, toolDeltas.length, "the mock reports one token per delta; all of it is credited");
+
+    const { ledger } = await admin(`/admin/requests/${chunks[0].id}`);
+    assert.equal(ledger.length, 1);
+    assert.equal(ledger[0].credited.completionTokens, toolDeltas.length);
+    assert.ok(ledger[0].costMicrocents > 0 && ledger[0].payoutMicrocents > 0);
+    assert.equal(ledger[0].tps, null, "tool answers are not throughput samples");
+  });
+
+  it("returns a non-streamed tool call in message.tool_calls with content null, honouring a named tool_choice", async () => {
+    const prompt = "TOOL_ME what time is it";
+    const res = await chat({ model: "mock-echo", tools: TOOLS, tool_choice: { type: "function", function: { name: "get_time" } }, messages: [{ role: "user", content: prompt }] });
+    const body: any = await res.json();
+    assert.equal(res.status, 200);
+    const [choice] = body.choices;
+    assert.equal(choice.finish_reason, "tool_calls");
+    assert.equal(choice.message.role, "assistant");
+    assert.equal(choice.message.content, null);
+    assert.equal(choice.message.tool_calls.length, 1);
+    const [call] = choice.message.tool_calls;
+    assert.match(call.id, /^call_[0-9a-f]{24}$/);
+    assert.deepEqual([call.type, call.function.name, JSON.parse(call.function.arguments)], ["function", "get_time", { text: prompt, n: 0 }]);
+    assert.ok(body.usage.completion_tokens > 0);
+  });
+
+  it("sends tool results back to a host, which sees which function each one answers", async () => {
+    const prompt = "TOOL_ME weather and time";
+    const first: any = await (await chat({ model: "mock-echo", tools: TOOLS, messages: [{ role: "user", content: prompt }] })).json();
+    const assistant = first.choices[0].message;
+    const res = await chat({
+      model: "mock-echo",
+      tools: TOOLS,
+      messages: [
+        { role: "user", content: prompt },
+        assistant, // content null + tool_calls, exactly as returned
+        { role: "tool", tool_call_id: assistant.tool_calls[0].id, content: "18 C and sunny" },
+        { role: "tool", tool_call_id: assistant.tool_calls[1].id, content: [{ type: "text", text: "14:05" }] },
+      ],
+    });
+    const body: any = await res.json();
+    assert.equal(res.status, 200);
+    assert.equal(body.choices[0].message.content, "Tool get_time said: 14:05");
+    assert.equal(body.choices[0].message.tool_calls, undefined);
+    assert.equal(body.choices[0].finish_reason, "stop");
+  });
+
+  it("keeps only the first call when parallel_tool_calls is false (Ollama hosts can't be told)", async () => {
+    const res = await chat({ model: "mock-echo", stream: true, parallel_tool_calls: false, tools: TOOLS, messages: [{ role: "user", content: "TOOL_ME one only" }] });
+    const { chunks, toolDeltas } = parseSse(await res.text());
+    assert.deepEqual([...new Set(toolDeltas.map((d) => d.index))], [0]);
+    assert.deepEqual(assembleToolCalls(toolDeltas).map((c) => c.function.name), ["get_weather"]);
+    assert.equal(chunks.at(-1).choices[0].finish_reason, "tool_calls");
+  });
+
+  it("answers in text when tools are offered but not needed, and refuses malformed tool requests in our own words", async () => {
+    const plain: any = await (await chat({ model: "mock-echo", tools: TOOLS, tool_choice: "auto", messages: [{ role: "user", content: "just talk" }] })).json();
+    assert.deepEqual([plain.choices[0].message.content, plain.choices[0].finish_reason], ["Echo: just talk", "stop"]);
+    const none: any = await (await chat({ model: "mock-echo", tools: TOOLS, tool_choice: "none", messages: [{ role: "user", content: "TOOL_ME but none" }] })).json();
+    assert.deepEqual([none.choices[0].message.content, none.choices[0].finish_reason], ["Echo: TOOL_ME but none", "stop"], "tool_choice none: no call");
+
+    const bad = async (body: Record<string, unknown>, param: string) => {
+      const res = await chat({ model: "mock-echo", messages: [{ role: "user", content: "hi" }], ...body });
+      const err = ((await res.json()) as any).error;
+      assert.equal(res.status, 400, JSON.stringify(err));
+      assert.equal(err.param, param);
+    };
+    await bad({ tools: [{ type: "function", function: { name: "has space" } }] }, "tools.0.function.name");
+    await bad({ tools: [TOOLS[0], TOOLS[0]] }, "tools");
+    await bad({ tools: TOOLS, tool_choice: { type: "function", function: { name: "nope" } } }, "tool_choice");
+    await bad({ tool_choice: "required" }, "tool_choice");
+    await bad({ messages: [{ role: "user", content: "hi" }, { role: "tool", content: "x" }] }, "messages.1.tool_call_id");
+  });
+
+  it("routes tool requests only to hosts that offer tools, and 400s when none serves the model", async () => {
+    startAgent("node-plain", ["--tools", "off", "--mock-model", "mock-plain"]);
+    await verifiedNode("node-plain");
+    const models = ((await (await fetch(`${base}/v1/models`)).json()) as any).data;
+    const plainModel = models.find((m: any) => m.id === "mock-plain");
+    const echoModel = models.find((m: any) => m.id === "mock-echo");
+    assert.ok(!plainModel.supported_parameters.includes("tools"));
+    assert.equal(plainModel.p2p.tool_hosts, 0);
+    assert.ok(echoModel.supported_parameters.includes("tools") && echoModel.supported_parameters.includes("tool_choice"));
+    assert.equal(echoModel.p2p.tool_hosts, 1);
+
+    for (const stream of [false, true]) {
+      const res = await chat({ model: "mock-plain", stream, tools: TOOLS, messages: [{ role: "user", content: "TOOL_ME" }] });
+      const err = ((await res.json()) as any).error;
+      assert.equal(res.status, 400);
+      assert.deepEqual([err.type, err.code, err.param], ["invalid_request_error", "unsupported_feature", "tools"]);
+      assert.match(err.message, /supports tool calling/);
+    }
+    // Tool turns in the history need a tool host too, even without tools in this request.
+    const history = await chat({
+      model: "mock-plain",
+      messages: [
+        { role: "user", content: "hi" },
+        { role: "assistant", content: null, tool_calls: [{ id: "call_1", type: "function", function: { name: "get_time", arguments: "{}" } }] },
+        { role: "tool", tool_call_id: "call_1", content: "14:05" },
+      ],
+    });
+    assert.equal(history.status, 400);
+    await history.text();
+    const ok: any = await (await chat({ model: "mock-plain", messages: [{ role: "user", content: "plain works" }] })).json();
+    assert.equal(ok.choices[0].message.content, "Echo: plain works");
+
+    procs.find((p) => p.spawnargs.includes("node-plain"))!.kill();
+    await waitFor("node-plain offline", async () => !(await admin("/admin/nodes")).nodes.find((n: any) => n.name === "node-plain").online);
+  });
+
+  it("does not fail over once a tool call has started: the request fails, free, with our own message", async () => {
+    // Two hosts that crash 5 deltas into an answer containing CRASH_TOOL: failing over would reach the second one.
+    for (const name of ["node-t1", "node-t2"]) startAgent(name, ["--mock-model", "mock-crash", "--mock-tps", "100", "--mock-crash-trigger", "CRASH_TOOL"]);
+    await verifiedNode("node-t1");
+    await verifiedNode("node-t2");
+    await fund("buyer-tools", 5);
+    const key = (await adminPost("/admin/keys", { userId: "buyer-tools", label: "agent" })).key;
+    const res = await chat({ model: "mock-crash", stream: true, tools: TOOLS, messages: [{ role: "user", content: "TOOL_ME CRASH_TOOL" }] }, key);
+    assert.equal(res.status, 200);
+    const text = await res.text();
+    const { done, chunks, toolDeltas } = parseSse(text);
+    assert.ok(done, "ends with [DONE]");
+    assert.ok(toolDeltas.length >= 1 && toolDeltas.length <= 5, "part of a tool call reached the buyer");
+    assert.deepEqual(chunks.at(-1).error, {
+      message: "The host failed while writing a tool call (host disconnected). Retry the request.",
+      type: "server_error",
+      param: null,
+      code: "upstream_failed",
+    });
+    const req = await waitFor("request saved", async () => {
+      const r = (await admin("/admin/requests?limit=1")).requests[0];
+      return r.id === chunks[0].id && r;
+    });
+    assert.deepEqual([req.status, req.attempts, req.costMicrocents], ["failed", 1, 0]);
+    assert.deepEqual(await creditOf("buyer-tools"), { balanceMicrocents: usd(5), promoMicrocents: 0 }, "not charged");
+
+    for (const name of ["node-t1", "node-t2"]) procs.find((p) => p.spawnargs.includes(name))!.kill();
+    await waitFor("tool test hosts offline", async () => (await admin("/admin/nodes")).nodes.filter((n: any) => n.name.startsWith("node-t") && n.online).length === 0);
   });
 
   it("fails over mid-stream when a host crashes, without losing or duplicating tokens", async () => {
@@ -449,6 +637,7 @@ describe("p2pai end-to-end", () => {
       line("a", { model: "mock-echo", messages: [{ role: "user", content: "batch one" }] }),
       line("b", { model: "mock-echo", tools: [{ type: "function" }], messages: [{ role: "user", content: "bad" }] }),
       line("c", { model: "mock-echo", messages: [{ role: "user", content: "same words both times" }] }),
+      line("d", { model: "mock-echo", tools: TOOLS, messages: [{ role: "user", content: "TOOL_ME in a batch" }] }),
     ]);
     assert.deepEqual([file.object, file.purpose, file.filename], ["file", "batch", "requests.jsonl"]);
 
@@ -456,18 +645,21 @@ describe("p2pai end-to-end", () => {
       await api("/v1/batches", { method: "POST", body: JSON.stringify({ input_file_id: file.id, endpoint: "/v1/chat/completions", completion_window: "24h", metadata: { run: "e2e" } }) })
     ).json();
     assert.equal(created.object, "batch");
-    assert.equal(created.request_counts.total, 3);
+    assert.equal(created.request_counts.total, 4);
     const done = await waitFor("batch completed", async () => {
       const b: any = await (await api(`/v1/batches/${created.id}`)).json();
       return b.status === "completed" && b;
     });
-    assert.deepEqual(done.request_counts, { total: 3, completed: 2, failed: 1 });
+    assert.deepEqual(done.request_counts, { total: 4, completed: 3, failed: 1 });
     assert.deepEqual(done.metadata, { run: "e2e" });
 
     const out = (await (await api(`/v1/files/${done.output_file_id}/content`)).text()).trim().split("\n").map((l) => JSON.parse(l));
-    assert.deepEqual(out.map((r) => r.custom_id), ["a", "c"]);
+    assert.deepEqual(out.map((r) => r.custom_id), ["a", "c", "d"]);
     assert.equal(out[0].response.status_code, 200);
     assert.equal(out[0].response.body.choices[0].message.content, "Echo: batch one");
+    const toolChoice = out[2].response.body.choices[0];
+    assert.deepEqual([toolChoice.finish_reason, toolChoice.message.content], ["tool_calls", null]);
+    assert.deepEqual(toolChoice.message.tool_calls.map((c: any) => c.function.name), ["get_weather", "get_time"]);
     const errs = (await (await api(`/v1/files/${done.error_file_id}/content`)).text()).trim().split("\n").map((l) => JSON.parse(l));
     assert.deepEqual([errs.length, errs[0].custom_id, errs[0].response.status_code], [1, "b", 400]);
 

@@ -1,7 +1,13 @@
 // Wire protocol between orchestrator and host agents (JSON frames over WebSocket).
 // Single source of truth: both sides validate every received frame with these schemas.
 import { z } from "zod";
+import { MAX_TOOLS } from "./limits";
 
+/**
+ * Tool calling (2026-12) was added without a bump: every new field is optional, and the orchestrator sends tool
+ * requests (`tools`, tool-role messages, assistant `tool_calls`) only to nodes whose ModelInfo says `tools: true`,
+ * which only agents that understand them send. Older agents keep receiving byte-identical plain requests.
+ */
 export const PROTOCOL_VERSION = 1;
 export const HOST_WS_PATH = "/ws/host";
 
@@ -49,6 +55,11 @@ export const ModelInfo = z.object({
   /** Mixture-of-experts reads only active weights per token, so the dense bandwidth
    *  ceiling does not apply. null = unknown (ceiling check skipped). */
   moe: z.boolean().nullable(),
+  /**
+   * Serves OpenAI tool calling for this model. Only `true` makes the node eligible for tool requests; absent
+   * (agents from before tool calling) or null (unknown) means plain requests only.
+   */
+  tools: z.boolean().nullable().optional(),
 });
 export type ModelInfo = z.infer<typeof ModelInfo>;
 
@@ -61,11 +72,64 @@ export const Availability = z.object({
 });
 export type Availability = z.infer<typeof Availability>;
 
+// ── Tool calling (OpenAI `tools`) ──
+// Limits match OpenAI's: at most MAX_TOOLS (128) tools per request, function names of 1-64 letters, digits, `_` or `-`.
+
+export const MAX_TOOL_CALLS = 128;
+export const TOOL_NAME_PATTERN = /^[a-zA-Z0-9_-]{1,64}$/;
+
+export const WireTool = z.object({
+  type: z.literal("function"),
+  function: z.object({
+    name: z.string().regex(TOOL_NAME_PATTERN),
+    description: z.string().optional(),
+    /** JSON Schema of the arguments object. */
+    parameters: z.record(z.string(), z.unknown()).optional(),
+  }),
+});
+export type WireTool = z.infer<typeof WireTool>;
+
+export const WireToolChoice = z.union([
+  z.enum(["none", "auto", "required"]),
+  z.object({ type: z.literal("function"), function: z.object({ name: z.string().regex(TOOL_NAME_PATTERN) }) }),
+]);
+export type WireToolChoice = z.infer<typeof WireToolChoice>;
+
+/** A tool call in the conversation history, in OpenAI's shape (arguments as a JSON string). */
+export const WireToolCall = z.object({
+  id: z.string().max(200),
+  type: z.literal("function"),
+  function: z.object({ name: z.string().max(200), arguments: z.string() }),
+});
+export type WireToolCall = z.infer<typeof WireToolCall>;
+
 export const WireMessage = z.object({
-  role: z.enum(["system", "user", "assistant"]),
+  role: z.enum(["system", "user", "assistant", "tool"]),
   content: z.string(),
+  /** Assistant turn that called tools (content may be ""). */
+  tool_calls: z.array(WireToolCall).max(MAX_TOOL_CALLS).optional(),
+  /** Tool result: the call it answers, and that call's function name (resolved by the orchestrator when known). */
+  tool_call_id: z.string().max(200).optional(),
+  name: z.string().max(200).optional(),
 });
 export type WireMessage = z.infer<typeof WireMessage>;
+
+/**
+ * One streamed piece of a tool call. The first delta of each call carries its `name`; later deltas with the same
+ * `index` append to its `arguments`. Indexes start at 0 and a new call takes the next one. Call ids are minted by
+ * the orchestrator, so hosts don't send them.
+ */
+export const ToolCallDelta = z.object({
+  index: z.number().int().min(0).max(MAX_TOOL_CALLS - 1),
+  name: z.string().min(1).max(200).optional(),
+  arguments: z.string().optional(),
+});
+export type ToolCallDelta = z.infer<typeof ToolCallDelta>;
+
+/** Does this conversation need a host that understands tool calling (tools offered, or tool turns in its history)? */
+export function needsToolSupport(messages: readonly WireMessage[], tools: readonly WireTool[] | undefined): boolean {
+  return (tools?.length ?? 0) > 0 || messages.some((m) => m.role === "tool" || (m.tool_calls?.length ?? 0) > 0);
+}
 
 export const InferParams = z.object({
   temperature: z.number().min(0).max(2).optional(),
@@ -117,6 +181,8 @@ export const ChunkFrame = z.object({
   type: z.literal("chunk"),
   requestId: z.string().max(100),
   content: z.string(),
+  /** Only on jobs sent with `tools`. */
+  toolCalls: z.array(ToolCallDelta).min(1).max(MAX_TOOL_CALLS).optional(),
 });
 
 export const DoneFrame = z.object({
@@ -171,6 +237,11 @@ export const InferFrame = z.object({
   params: InferParams,
   /** Already-delivered assistant text from a failed node; continue from here. */
   continuation: z.string().nullable(),
+  /** Tool calling: set only on jobs for nodes whose model advertises `tools: true`. */
+  tools: z.array(WireTool).min(1).max(MAX_TOOLS).optional(),
+  toolChoice: WireToolChoice.optional(),
+  /** false = answer with at most one tool call (the orchestrator also drops any extra). */
+  parallelToolCalls: z.boolean().optional(),
 });
 
 export const CancelFrame = z.object({

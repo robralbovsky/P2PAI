@@ -12,7 +12,7 @@ import { HostAgent, AGENT_VERSION } from "./agent";
 import { MockBackend } from "./backends/mock";
 import { OllamaBackend } from "./backends/ollama";
 import { OpenAiCompatBackend } from "./backends/openai-compat";
-import type { Backend } from "./backends/types";
+import { type Backend, type ToolPolicy, applyToolPolicy } from "./backends/types";
 import { DEFAULT_MIN_TPS, runDoctor } from "./doctor";
 import { describeHardware, detectHardware } from "./hardware";
 import { checkAvailability } from "./idle";
@@ -43,6 +43,11 @@ Options:
   --backend-api-key <key>  Bearer key for an openai-compat backend (optional)
   --models <a,b>           Only serve these model ids (default: all the backend has; Ollama :cloud
                            proxy tags are skipped unless listed here)
+  --tools <auto|on|off>    Offer models for tool calling (coding agents need it)    [default auto]
+                           auto: Ollama models whose /api/show lists "tools"; openai-compat servers: none.
+                           on:   also openai-compat models (start the server with tool parsing, e.g.
+                                 llama-server --jinja, vllm --enable-auto-tool-choice --tool-call-parser <p>).
+                           off:  plain requests only.
   --max-concurrency <n>    Parallel jobs                                        [default 1]
   --require-idle <min>     Only accept jobs after <min> minutes without keyboard/mouse input (0 = always) [default 0]
   --allow-battery          Serve while a MacBook is on battery (default: pause)
@@ -53,6 +58,8 @@ Options:
   --mock-stall-trigger <s> mock backend: never answer a prompt containing <s> (timeout testing)
   --mock-error-trigger <s> mock backend: fail a prompt containing <s> with a retryable error naming a LAN address
   --mock-reject-trigger <s> mock backend: refuse a prompt containing <s> as invalid (non-retryable)
+  --mock-tool-trigger <s>  mock backend: call the offered tools when the prompt contains <s>
+  --mock-model <id>        mock backend: model id to serve                      [default mock-echo]
   --json                   doctor: print one machine-readable JSON report instead of text
   -h, --help
 
@@ -69,6 +76,7 @@ const { values, positionals } = parseArgs({
     "backend-url": { type: "string" },
     "backend-api-key": { type: "string" },
     models: { type: "string" },
+    tools: { type: "string", default: "auto" },
     "max-concurrency": { type: "string", default: "1" },
     "require-idle": { type: "string", default: "0" },
     "allow-battery": { type: "boolean", default: false },
@@ -79,6 +87,8 @@ const { values, positionals } = parseArgs({
     "mock-stall-trigger": { type: "string" },
     "mock-error-trigger": { type: "string" },
     "mock-reject-trigger": { type: "string" },
+    "mock-tool-trigger": { type: "string" },
+    "mock-model": { type: "string" },
     json: { type: "boolean", default: false },
     help: { type: "boolean", short: "h", default: false },
   },
@@ -108,6 +118,8 @@ function makeBackend(kind: string): Backend {
         stallTrigger: values["mock-stall-trigger"] ?? null,
         errorTrigger: values["mock-error-trigger"] ?? null,
         rejectTrigger: values["mock-reject-trigger"] ?? null,
+        toolTrigger: values["mock-tool-trigger"] ?? null,
+        model: values["mock-model"],
       });
     default:
       console.error(`Unknown --backend ${kind}. Use ollama | mlx | vllm | openai-compat | mock.`);
@@ -125,6 +137,11 @@ const int = (name: string, v: string | undefined, min: number) => {
 };
 
 const backend = makeBackend(values.backend!);
+const toolPolicy = values.tools as ToolPolicy;
+if (!["auto", "on", "off"].includes(toolPolicy)) {
+  console.error(`Unknown --tools ${values.tools}. Use auto | on | off.`);
+  process.exit(2);
+}
 const orchestratorInput = values.orchestrator ?? process.env.P2P_ORCHESTRATOR_URL;
 let orchestratorUrl: string;
 try {
@@ -143,8 +160,9 @@ if (positionals[0] === "detect") {
   console.log(`Hardware:     ${describeHardware(hardware)}`);
   console.log(`Backend:      ${backend.kind} @ ${backend.url}`);
   try {
-    const models = await backend.listModels();
-    console.log(`Models:       ${models.length ? models.map((m) => `${m.id}${m.sizeBytes ? ` (${(m.sizeBytes / 1e9).toFixed(1)} GB)` : ""}`).join(", ") : "(none)"}`);
+    const models = applyToolPolicy(await backend.listModels(), toolPolicy);
+    const describe = (m: (typeof models)[number]) => [m.sizeBytes ? `${(m.sizeBytes / 1e9).toFixed(1)} GB` : null, m.tools ? "tools" : null].filter(Boolean).join(", ");
+    console.log(`Models:       ${models.length ? models.map((m) => `${m.id}${describe(m) ? ` (${describe(m)})` : ""}`).join(", ") : "(none)"}`);
   } catch (err) {
     console.log(`Models:       backend unreachable (${String(err)})`);
   }
@@ -181,6 +199,7 @@ const agent = new HostAgent({
   name: values.name ?? os.hostname(),
   backend,
   modelFilter,
+  toolPolicy,
   maxConcurrency: int("max-concurrency", values["max-concurrency"], 1),
   idlePolicy,
   identityFile,

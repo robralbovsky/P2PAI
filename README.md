@@ -441,6 +441,7 @@ npm run agent -- --require-idle 5        # only accept jobs after 5 min without 
 npm run agent -- --models llama3.2:3b    # serve only specific models (also the only way to serve an Ollama :cloud tag)
 npm run agent -- --max-concurrency 2     # parallel jobs (if RAM allows)
 npm run agent -- --allow-battery         # MacBooks pause on battery by default
+npm run agent -- --backend vllm --tools on   # offer tool calling on a server started with tool-call parsing
 ```
 
 ## Tests
@@ -461,7 +462,7 @@ file in `supabase/migrations/` exactly as written, so you don't need a Supabase 
 
 | Area | Behaviour |
 |---|---|
-| API | `/v1/models` and `/v1/chat/completions` (stream and non-stream). OpenAI error envelope. `stream_options.include_usage`. Usage is also attached to the final chunk. SSE keepalives during cold model loads; whitespace keepalive for non-streaming requests past 60 s. `Retry-After` on every 429 and 503. `/v1/*` open to every browser origin. Failed requests are free. |
+| API | `/v1/models` and `/v1/chat/completions` (stream and non-stream), with OpenAI tool calling (`tools`, `tool_choice`, `parallel_tool_calls`) on hosts that offer it. OpenAI error envelope. `stream_options.include_usage`. Usage is also attached to the final chunk. SSE keepalives during cold model loads; whitespace keepalive for non-streaming requests past 60 s. `Retry-After` on every 429 and 503. `/v1/*` open to every browser origin. Failed requests are free. |
 | Auth | Supabase email/password accounts. Buyer API keys and host join tokens belong to a user and are stored as SHA-256 hashes. Hosts enroll once with a join token, then authenticate with their node ID and secret. |
 | Routing | Picks the node with the fewest active jobs, then the highest measured tok/s. Waits for capacity up to `P2P_QUEUE_TIMEOUT_MS`. |
 | Failover | First-token and stall timeouts. If a node disconnects or errors, the request moves to another node and continues from the text already delivered (up to 3 attempts). If the client disconnects, the job is cancelled on the node. |
@@ -470,9 +471,9 @@ file in `supabase/migrations/` exactly as written, so you don't need a Supabase 
 | Billing | Stripe Checkout prepaid packs ($5 to $100). Signed webhook, idempotent `credit_user_from_stripe()`, balance in `credit_balances` (micro-cents). Per-attempt debit, 402 at zero, starter credit never paid out. Hosts can convert earnings to credit (+25%). |
 | Pricing | Size tiers, per-model overrides (`P2P_MODEL_PRICES`), `:trusted` premium route (2x, 70% to host), Batch API at half price on idle hosts. |
 | Ledger | `usage_ledger`: one row per node attempt, with buyer cost and host payout in micro-cents. The usage counts that hosts report are capped by what the orchestrator can bound, and both the reported and credited counts are stored. SQLite or Postgres. |
-| Host agent | Detects chip, RAM and GPU. Reads macOS idle time and battery state, and Windows idle time. Backends: Ollama, any OpenAI-compatible server (MLX, LM Studio, llama.cpp) and mock. Graceful drain on Ctrl+C. |
+| Host agent | Detects chip, RAM and GPU. Reads macOS idle time and battery state, and Windows idle time. Backends: Ollama, any OpenAI-compatible server (MLX, LM Studio, llama.cpp) and mock. Offers tool calling per model (`--tools auto\|on\|off`; auto = Ollama models whose capabilities list `tools`). Graceful drain on Ctrl+C. |
 
-Not yet supported, and rejected with a clear 400 error naming the field in `param`: tool calling, image inputs, `n > 1`,
+Not yet supported, and rejected with a clear 400 error naming the field in `param`: legacy `functions` / `function_call` (use `tools`), image inputs, `n > 1`,
 JSON mode and structured outputs (`response_format` other than `text`), and `logprobs: true` / `top_logprobs`
 (`logprobs: false` or `null` is accepted). Not available (404): `/v1/embeddings`, the Responses API (`/v1/responses`),
 legacy `/v1/completions`, `GET /v1/models/{id}`. Buyers see the full list on `/docs`.

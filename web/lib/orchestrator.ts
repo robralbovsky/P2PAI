@@ -6,7 +6,9 @@ export interface NetworkModel {
   id: string;
   /** OpenRouter format: USD per token, as strings. */
   pricing?: { prompt: string; completion: string };
-  p2p?: { hosts: number; available_hosts: number; trusted?: boolean };
+  /** OpenRouter format; includes "tools" while a host serves tool calling for this model. */
+  supported_parameters?: string[];
+  p2p?: { hosts: number; available_hosts: number; tool_hosts?: number; trusted?: boolean };
 }
 
 async function getJson<T>(path: string): Promise<T | null> {

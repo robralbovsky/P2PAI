@@ -32,7 +32,8 @@ interface NodeRow {
   quarantined: boolean;
   quarantine_reason: string | null;
   hardware: { chip: string | null; cpuModel: string; totalMemBytes: number; gpus?: { name: string }[] } | null;
-  models: { id: string }[];
+  /** As the agent reported them (ModelInfo); `tools` is absent for agents from before tool calling. */
+  models: { id: string; tools?: boolean | null }[];
   tps: Record<string, number>;
 }
 interface StatRow {
@@ -246,6 +247,12 @@ async function HostDashboard({ userId, searchParams }: { userId: string; searchP
                             <span key={m.id} className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-xs text-zinc-300">
                               {m.id}
                               {n.tps?.[m.id] ? <span className="text-zinc-500"> · {n.tps[m.id]!.toFixed(0)} tok/s</span> : null}
+                              {m.tools ? (
+                                <span className="text-sky-400/80" title="Offered for tool calling (coding agents)">
+                                  {" "}
+                                  · tools
+                                </span>
+                              ) : null}
                             </span>
                           ))}
                         </div>

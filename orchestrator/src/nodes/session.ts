@@ -8,12 +8,13 @@ import type {
   InferFrame,
   ModelInfo,
   OrchestratorFrame,
+  ToolCallDelta,
   Usage,
 } from "@p2pai/shared";
 import { log } from "../log";
 
 export interface JobHandlers {
-  onChunk(text: string): void;
+  onChunk(text: string, toolCalls: ToolCallDelta[] | undefined): void;
   onDone(finishReason: FinishReason, usage: Usage | null): void;
   onError(message: string, retryable: boolean): void;
   onDisconnect(): void;
@@ -76,6 +77,11 @@ export class NodeSession {
     return this.canTakeWork(requireVerified, now) && !!this.model(model);
   }
 
+  /** Does this node's agent serve tool calling for `model`? Agents from before tool calling never say so. */
+  servesTools(model: string): boolean {
+    return this.model(model)?.tools === true;
+  }
+
   send(frame: OrchestratorFrame): boolean {
     if (this.closed || this.ws.readyState !== this.ws.OPEN) return false;
     this.ws.send(JSON.stringify(frame));
@@ -94,8 +100,8 @@ export class NodeSession {
     if (this.jobs.delete(requestId)) this.send({ type: "cancel", requestId });
   }
 
-  onChunk(requestId: string, content: string) {
-    this.jobs.get(requestId)?.onChunk(content);
+  onChunk(requestId: string, content: string, toolCalls?: ToolCallDelta[]) {
+    this.jobs.get(requestId)?.onChunk(content, toolCalls);
   }
 
   onDone(requestId: string, finishReason: FinishReason, usage: Usage | null) {

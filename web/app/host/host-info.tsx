@@ -122,6 +122,12 @@ export function SetupGuide({ repoUrl, wsUrl, tokenSlot }: { repoUrl: string; wsU
                 Any chat model works. Using vLLM, MLX or LM Studio instead? Start its server and use <C>--backend vllm</C> (port 8000) or{" "}
                 <C>--backend openai-compat --backend-url http://127.0.0.1:8080</C> in steps 3 and 4.
               </p>
+              <p className="text-xs text-zinc-500">
+                Coding agents need tool calling. Ollama models that support it (<C>ollama show &lt;model&gt;</C> lists <C>tools</C> under
+                Capabilities) are offered for it automatically. With another server, start it with tool-call parsing on (for example{" "}
+                <C>llama-server --jinja</C>, <C>vllm serve --enable-auto-tool-choice --tool-call-parser …</C>) and add <C>--tools on</C> in
+                step 4. <C>--tools off</C> serves plain chat only.
+              </p>
             </Step>
             <Step n={2} title="Get the agent">
               <CodeBlock code={steps.install} />
@@ -251,8 +257,10 @@ export function SecurityFaq({ repoUrl, wsUrl }: { repoUrl: string; wsUrl: string
         <p>
           Only what four message types allow: <C>welcome</C>, <C>rejected</C>, <C>infer</C>, <C>cancel</C>. Every frame is
           schema-validated and anything else is dropped. <C>infer</C> is a chat request (messages plus temperature, top_p, max_tokens, stop,
-          seed, presence/frequency penalty) for a model your server already lists; the agent refuses any other model id. There is no message
-          for running commands, reading files, downloading models or updating the agent.
+          seed, presence/frequency penalty, and tool definitions for models you offer for tool calling) for a model your server already
+          lists; the agent refuses any other model id. A tool call is text the model writes and the agent sends back: the agent never runs
+          a tool, the buyer&apos;s own software does, on the buyer&apos;s machine. There is no message for running commands, reading files,
+          downloading models or updating the agent.
         </p>
       ),
       src: ["shared/src/protocol.ts", "host-agent/src/agent.ts"],
@@ -290,14 +298,15 @@ export function SecurityFaq({ repoUrl, wsUrl }: { repoUrl: string; wsUrl: string
               chip, GPU name and GPU core count on Macs; GPU names and VRAM on NVIDIA machines.
             </li>
             <li>
-              <b className="font-medium text-zinc-300">Models:</b> id, file size, quantization and MoE flag, as your server lists them.
+              <b className="font-medium text-zinc-300">Models:</b> id, file size, quantization and MoE flag, as your server lists them, and
+              whether each is offered for tool calling.
             </li>
             <li>
               <b className="font-medium text-zinc-300">Availability:</b> available or not (with the reason), active job count, seconds since
               last input (only with <C>--require-idle</C>), battery state (macOS).
             </li>
             <li>
-              <b className="font-medium text-zinc-300">Job results:</b> generated text, token counts, and error messages, which can include
+              <b className="font-medium text-zinc-300">Job results:</b> generated text and tool calls, token counts, and error messages, which can include
               up to 500 characters of your model server&apos;s error response. Error text stays with the operator: buyers only ever see a
               generic message.
             </li>

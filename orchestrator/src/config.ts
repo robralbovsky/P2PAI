@@ -9,6 +9,7 @@ import {
   DEFAULT_BATCH_RETENTION_MS,
   DEFAULT_MAX_CONCURRENT_PER_USER,
   DEFAULT_RATE_LIMIT_RPM,
+  DEFAULT_TOOL_CALL_TIMEOUT_MS,
 } from "@p2pai/shared/limits";
 import { type ModelPriceOverrides, perMillionUsdToMicrocents } from "@p2pai/shared/pricing";
 import { parseCorsOrigins } from "./api/http-util";
@@ -85,6 +86,11 @@ export const config = {
   firstTokenTimeoutMs: num("P2P_FIRST_TOKEN_TIMEOUT_MS", 120_000),
   stallTimeoutMs: num("P2P_STALL_TIMEOUT_MS", 30_000),
   queueTimeoutMs: num("P2P_QUEUE_TIMEOUT_MS", 30_000),
+  /**
+   * Requests that offer tools: first-token and stall timeouts are raised to at least this. Ollama sends a tool call
+   * only when it is complete, so a host writing a long call (a whole file as an argument) streams nothing meanwhile.
+   */
+  toolCallTimeoutMs: num("P2P_TOOL_CALL_TIMEOUT_MS", DEFAULT_TOOL_CALL_TIMEOUT_MS),
   /**
    * Non-streaming requests still running after this long get their 200 headers and a newline every 15 s
    * (JSON allows leading whitespace), so Cloudflare's 100 s wait for the first byte never turns them into a

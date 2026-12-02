@@ -13,7 +13,7 @@ import {
   parseFrame,
 } from "@p2pai/shared";
 import { OLLAMA_CLOUD_HINT, OllamaBackend } from "./backends/ollama";
-import { BackendError, type Backend } from "./backends/types";
+import { BackendError, type Backend, type ToolPolicy, applyToolPolicy } from "./backends/types";
 import { checkAvailability, type IdlePolicy } from "./idle";
 import { loadIdentity, saveIdentity } from "./identity";
 import { log } from "./log";
@@ -27,6 +27,8 @@ export interface AgentOptions {
   name: string | null;
   backend: Backend;
   modelFilter: string[] | null;
+  /** Which models are offered for tool calling (--tools). Default auto. */
+  toolPolicy?: ToolPolicy;
   maxConcurrency: number;
   idlePolicy: IdlePolicy;
   identityFile: string;
@@ -116,6 +118,7 @@ export class HostAgent {
     try {
       let models = await this.opts.backend.listModels();
       if (this.opts.modelFilter) models = models.filter((m) => this.opts.modelFilter!.includes(m.id));
+      models = applyToolPolicy(models, this.opts.toolPolicy ?? "auto");
       if (this.backendHealthy === false) log.info("backend is back", { backend: this.opts.backend.kind });
       this.backendHealthy = true;
       if (!models.length) {
@@ -143,7 +146,7 @@ export class HostAgent {
     const changed = JSON.stringify(models) !== JSON.stringify(this.models);
     this.models = models;
     if (changed) {
-      log.info("models", { models: models.map((m) => m.id) });
+      log.info("models", { models: models.map((m) => m.id), tools: models.filter((m) => m.tools).map((m) => m.id) });
       this.sendStatus();
     }
   }
@@ -300,19 +303,32 @@ export class HostAgent {
     this.jobs.set(requestId, controller);
     const started = Date.now();
     let chars = 0;
+    let toolCalls = 0;
     try {
       const result = await this.opts.backend.generate(
-        { model: frame.model, messages: frame.messages, params: frame.params, continuation: frame.continuation },
-        (content) => {
+        {
+          model: frame.model,
+          messages: frame.messages,
+          params: frame.params,
+          continuation: frame.continuation,
+          tools: frame.tools,
+          toolChoice: frame.toolChoice,
+          parallelToolCalls: frame.parallelToolCalls,
+        },
+        (content, calls) => {
           if (controller.signal.aborted) return;
+          // Tool calls only answer jobs that offered tools (an orchestrator that sent none can't read them).
+          const deltas = frame.tools?.length && calls?.length ? calls : undefined;
+          if (!content && !deltas) return;
           chars += content.length;
-          this.send({ type: "chunk", requestId, content });
+          if (deltas) toolCalls += deltas.filter((d) => d.name).length;
+          this.send({ type: "chunk", requestId, content, ...(deltas ? { toolCalls: deltas } : {}) });
         },
         controller.signal,
       );
       if (!controller.signal.aborted) {
         this.send({ type: "done", requestId, finishReason: result.finishReason, usage: result.usage });
-        log.info("job done", { requestId, model: frame.model, ms: Date.now() - started, chars, usage: result.usage });
+        log.info("job done", { requestId, model: frame.model, ms: Date.now() - started, chars, toolCalls: toolCalls || undefined, usage: result.usage });
       }
     } catch (err) {
       if (controller.signal.aborted) {

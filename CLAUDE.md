@@ -33,7 +33,7 @@ Read it before changing anything; update it when a decision changes.
 | Folder          | What it is                                                                 |
 |-----------------|----------------------------------------------------------------------------|
 | `orchestrator/` | HTTP + WebSocket server. OpenAI-compatible API, host registry, routing, failover, verification benchmarks, token ledger. |
-| `host-agent/`   | CLI run by hosts. Detects hardware, connects **outbound** over WebSocket (no open ports, NAT-safe), reports idle status, runs inference against a local backend. `doctor` subcommand (`src/doctor.ts`): read-only pre-flight check with fixes per failure. |
+| `host-agent/`   | CLI run by hosts. Detects hardware, connects **outbound** over WebSocket (no open ports, NAT-safe), reports idle status, runs inference (and tool calling, never executing tools) against a local backend. `doctor` subcommand (`src/doctor.ts`): read-only pre-flight check with fixes per failure. |
 | `web/`          | Next.js 16 + Tailwind 4 + Supabase Auth. Landing, Host dashboard, Buyer dashboard. Reads/writes Supabase directly under RLS. The service-role key is used only by the Stripe webhook (`lib/supabase/admin.ts`). |
 | `shared/`       | Wire protocol (zod), key/token generation + hashing (`@p2pai/shared/keys`, server-only), pricing (`@p2pai/shared/pricing`), published API limits (`@p2pai/shared/limits`: orchestrator defaults and the numbers the web quotes). One source of truth for every workspace. |
 | `supabase/migrations/` | Postgres schema + RLS, numbered and idempotent (`001_init.sql`, `002_stripe_credits.sql`, `003_starter_credits.sql`, `004_credit_spending.sql`, `005_host_earnings.sql`, `006_trusted_hosts_and_batches.sql`, `007_key_spend_limits.sql`, `008_api_hardening.sql`, `009_referral_attribution.sql`), pasted into the Supabase SQL editor in order; the orchestrator never runs DDL. Tests apply every file. |
@@ -51,7 +51,8 @@ Read it before changing anything; update it when a decision changes.
 4. **Backends are plugins** (`host-agent/src/backends/*`): `ollama` (its `:cloud` proxy tags, which run on ollama.com, are
    skipped unless named in `--models`; `doctor` benchmarks the smallest model with size > 0), `openai-compat`
    (mlx_lm.server, LM Studio, llama.cpp server, vLLM; `--backend vllm` = openai-compat on :8000), `mock` (tests/CI).
-   Adding CUDA hosts = no protocol change.
+   Adding CUDA hosts = no protocol change. Each backend says per model whether it does tool calling (`ModelInfo.tools`,
+   decision 21); `--tools auto|on|off` decides what the agent offers.
 5. **Benchmarks look like normal jobs.** The agent cannot tell a verification probe from paid traffic,
    so it cannot special-case it.
 6. **Physics-based anti-spoofing.** Decode speed is bounded by memory bandwidth:
@@ -63,14 +64,18 @@ Read it before changing anything; update it when a decision changes.
    node faster than physically possible for its claimed hardware is quarantined, but only on a sample of
    ≥ 32 completion tokens over ≥ 500 ms of decode (shorter bursts are skewed by chunk coalescing; they still update
    tok/s). Gemma 4 E2B/E4B count as 2.5/3.5 GB of dense weights (their file is mostly Per-Layer Embedding tables,
-   `denseWeightGB` in `nodes/hardware-profiles.ts`). A node that cannot
-   echo a random nonce is not running a real model and fails verification.
+   `denseWeightGB` in `nodes/hardware-profiles.ts`). Requests with tools are never throughput samples: Ollama holds a tool
+   call (and text that might start one) back and sends it at once, so chunk timing says nothing about decode speed. A node
+   that cannot echo a random nonce is not running a real model and fails verification.
 7. **Orchestrator-verified usage.** Token counts reported by hosts are capped by what the
    orchestrator can independently bound (UTF-8 bytes delivered, prompt bytes). Hosts cannot inflate
-   earnings beyond what they actually streamed. Both `reported_*` and `credited_*` are stored.
+   earnings beyond what they actually streamed. Both `reported_*` and `credited_*` are stored. With tools
+   (`util/tokens.ts`): delivered tool calls count as name + arguments bytes + `TOOL_CALL_OVERHEAD_TOKENS` each; the prompt
+   bound adds the tools' JSON, a fixed template allowance and the calls/results in the history.
 8. **Failover = continuation.** If a host dies mid-stream, the orchestrator re-dispatches to another
    host with the already-delivered text as an assistant prefill, and keeps streaming to the client on
-   the same response id. Each host is credited only for the tokens it produced.
+   the same response id. Each host is credited only for the tokens it produced. Not after a tool call has started:
+   a half-written call can't be prefilled portably, so the request fails (502 `upstream_failed`, free) and the client retries.
 9. **Ownership everywhere.** Every node belongs to the user whose join token enrolled it; every request
     to the owner of the API key. Secrets are 256-bit, shown once, stored as SHA-256 (`shared/src/keys.ts`).
     The web mints them server-side and inserts under the user's RLS session; the orchestrator only
@@ -193,7 +198,8 @@ Read it before changing anything; update it when a decision changes.
       the runner before each line), counted by `Store.batchStorageBytes`.
     - The public reference is `web/app/docs/page.tsx` (limits from `@p2pai/shared/limits`); update it with any API change.
       Its "Connect your tools" recipes (OpenCode, Cline / Roo Code, Continue, OpenAI SDKs) are pure functions in
-      `web/lib/snippets.ts`; the callout there says which agent modes need tool calling (400 until it ships): keep it true.
+      `web/lib/snippets.ts`; the coding-agent recipes use a model whose `supported_parameters` include `tools`, and the callout
+      says agents need one: keep it true.
 
 20. **Referral attribution is recorded, not paid** (`009_referral_attribution.sql`, `web/lib/referral.ts`). `proxy.ts` keeps a
     `?ref=<code>` from any page (`[A-Za-z0-9_-]{1,32}`, anything else dropped) in the HttpOnly `vramgrid_ref` cookie (30 days, last
@@ -202,16 +208,40 @@ Read it before changing anything; update it when a decision changes.
     `referred_at` is stamped by that trigger, and self-referral is a check violation. Post-beta rev-share must decide whether
     referrals attached long after `profiles.created_at` count.
 
+21. **Tool calling is routed by capability, so the protocol stayed at version 1** (`shared/src/protocol.ts`, `inference/tool-calls.ts`).
+    - Request: `tools` (function tools only, `MAX_TOOLS` = 128, `MAX_TOOLS_JSON_BYTES` = 512 KiB, OpenAI's name pattern, no
+      duplicates), `tool_choice` (none / auto / required / named; required or named without tools is a 400), `parallel_tool_calls`,
+      assistant `tool_calls` (arguments as a string, or an object we stringify) and `tool` messages (`tool_call_id` required; the
+      function name is resolved from the history and sent as `name`). Legacy `functions` / `function_call` / role `function`: 400.
+      `strict` is accepted, not enforced.
+    - Routing: every agent-facing tool field is optional. A model offers tools only when its agent sends `ModelInfo.tools: true`
+      (Ollama: `/api/show` capabilities include "tools"; openai-compat: only with `--tools on`; `--tools off`: none). A request that
+      offers tools or has tool turns in its history (`needsToolSupport`) goes only to such nodes (`RouteFilter.tools`), so agents
+      from before tool calling still get byte-identical plain jobs. No such node for the model → 400 `unsupported_feature`, param
+      `tools`, before any money is checked. `/v1/models` lists `supported_parameters` (OpenRouter's field) with tools / tool_choice /
+      parallel_tool_calls, and `p2p.tool_hosts`, while a host serves them.
+    - Wire: `infer` carries `tools`, `toolChoice`, `parallelToolCalls`; `chunk` carries `toolCalls` deltas (`index`, `name` on a
+      call's first delta, `arguments` pieces). Hosts send no call ids and keep finish reason stop/length: the orchestrator mints
+      `call_<24 hex>` ids, checks the index order and names (`ToolCallAssembler`; a violation fails the attempt as a host error),
+      drops calls after the first when `parallel_tool_calls` is false (Ollama can't be told), and reports `tool_calls` itself. The
+      agent passes tool deltas on only for jobs that offered tools.
+    - Backends: Ollama gets tool calls with object arguments and tool results with `tool_name`; tool_choice none sends no tools, a
+      named one sends only that tool, required is best effort. openai-compat gets OpenAI's exact message shape plus the three fields.
+    - Buyers: SSE `delta.tool_calls`, one call delta per chunk; non-streaming `message.tool_calls` with `content: null` when there
+      is no text. Requests offering tools get `P2P_TOOL_CALL_TIMEOUT_MS` (180 s) as first-token and stall timeout at least, because
+      Ollama sends a call only when it is complete.
+
 ### Request lifecycle
 1. Buyer sends `POST /v1/chat/completions` with `Authorization: Bearer <api key>` (stored as SHA-256). A `:trusted`
    suffix restricts routing to vetted nodes. Model no verified host serves → 404; balance ≤ 0 → 402 `insufficient_quota`.
 2. Router picks a node: online, authenticated, verified, idle, not in cooldown/quarantine, has the
-   model, has a free slot → least active jobs, then highest measured tok/s. If all are busy, waits up
-   to `P2P_QUEUE_TIMEOUT_MS`.
-3. `infer` frame goes to the node; `chunk` frames stream back and are forwarded as SSE.
+   model (and offers tools for it, if the request has tools or tool turns), has a free slot → least active jobs, then highest
+   measured tok/s. If all are busy, waits up to `P2P_QUEUE_TIMEOUT_MS`.
+3. `infer` frame goes to the node; `chunk` frames (text, tool-call deltas) stream back and are forwarded as SSE.
 4. First-token timeout (cold model load) and inter-token stall timeout guard every attempt.
 5. On disconnect/error/stall: cancel, exclude that node, retry on another with continuation
-   (max `P2P_MAX_ATTEMPTS`); a non-retryable error gets a second opinion (decision 19). Client disconnect → `cancel` to the node.
+   (max `P2P_MAX_ATTEMPTS`), unless a tool call had started (decision 8); a non-retryable error gets a second opinion
+   (decision 19). Client disconnect → `cancel` to the node.
 6. When the request ends, the attempts' total is debited once if it completed or the client disconnected (0 if it failed,
    0 for attempts that produced nothing, 0 if the node is their own), and each host's payout is limited to the
    bought-credit share. `usage_ledger` row per attempt (status, credited tokens, cost, payout, buyer + host user ids), plus a
@@ -221,7 +251,8 @@ Read it before changing anything; update it when a decision changes.
 Agent → orchestrator: `hello`, `status` (heartbeat, every 10 s), `chunk`, `done`, `job_error`.
 Orchestrator → agent: `welcome` (issues node id + secret on first enrollment), `rejected`,
 `infer`, `cancel`. All frames are JSON validated with zod on receipt; invalid frames are dropped
-and logged. Bump `PROTOCOL_VERSION` on breaking changes.
+and logged. Bump `PROTOCOL_VERSION` on breaking changes. Additive fields stay optional and are gated by a capability the
+agent advertises (tool calling: `ModelInfo.tools`, decision 21) so mixed agent versions keep working without a bump.
 
 ### Identity
 A host generates a **join token** on the Host Dashboard (per user, 30-day expiry, revocable). On first
@@ -263,8 +294,10 @@ from `.env` are seeded as secrets of the user `local-dev`.
   classes). Comments explain *why*, not *what*.
 - Tests: `node:test` via `tsx --test` (`orchestrator/test`, `host-agent/test`). The e2e test (`orchestrator/test/e2e.test.ts`) spins up a real
   orchestrator and mock agents and must keep passing (streaming, usage, ledger, failover, auth, `doctor` enrolls nothing, failed requests are free,
-  host error text never reaches buyers). Mock triggers (`--mock-stall-trigger`, `--mock-error-trigger`, `--mock-reject-trigger`)
-  simulate bad hosts; `test/openai-api.test.ts` covers the HTTP layer with a stub dispatcher.
+  host error text never reaches buyers, tool calls streamed and not, tool routing, no failover mid tool call). Mock triggers
+  (`--mock-stall-trigger`, `--mock-error-trigger`, `--mock-reject-trigger`) simulate bad hosts, `--mock-tool-trigger` makes the mock
+  call the offered tools and `--mock-model` changes its model id; `test/openai-api.test.ts` and `test/tools.test.ts` cover the HTTP
+  layer with a stub dispatcher.
 - `doctor` must stay read-only: no `hello` frame, no identity writes, only `127.0.0.1` port probes. Its output is ASCII with
   each command on its own line (pastes into bash, zsh, PowerShell 5.1, cmd); keep `/host` step 3 and its FAQ entry in sync.
 - Run `npm run typecheck && npm test` before considering a change done.
@@ -292,6 +325,7 @@ from `.env` are seeded as secrets of the user `local-dev`.
 | `P2P_FIRST_TOKEN_TIMEOUT_MS` | `120000` | Allows cold model load |
 | `P2P_STALL_TIMEOUT_MS` | `30000` | Max gap between tokens |
 | `P2P_QUEUE_TIMEOUT_MS` | `30000` | Wait for a free node before 503 |
+| `P2P_TOOL_CALL_TIMEOUT_MS` | `180000` | Requests offering tools: first-token and stall timeouts are at least this (Ollama sends a tool call only once complete) |
 | `P2P_NONSTREAM_KEEPALIVE_MS` | `60000` | Non-streaming request still running after this: send 200 + a newline every 15 s (beats Cloudflare's 100 s first-byte limit) |
 | `P2P_REBENCH_INTERVAL_MS` | `21600000` | Re-verify every 6 h |
 | `P2P_ORCHESTRATOR_URL` | `ws://localhost:8787` | Agent: where to connect |
@@ -353,7 +387,10 @@ balance enforcement~~ (both done in Phase 3), daily ledger roll-ups (free-tier D
   Retry-After, non-streaming keepalive, verified-only catalog, open CORS on `/v1/*`, batch storage cap, `/docs` page,
   un-revokable keys, 30-day usage view.
 - ✅ Growth prep: NVIDIA / CUDA decode ceilings (decision 6), `?ref=` referral attribution (`009`, decision 20, nothing paid yet),
-  "Connect your tools" recipes on `/docs`. Next: tool calling (OpenCode, Roo Code and agent modes need it), referral settlement.
+  "Connect your tools" recipes on `/docs`.
+- ✅ Tool calling (decision 21): `tools` / `tool_choice` / `parallel_tool_calls`, tool turns, routing to hosts that offer it,
+  Ollama + openai-compat passthrough, `--tools`, `supported_parameters` in `/v1/models`. Next: referral settlement; tool-call
+  quality checks in verification (a host could advertise tools for a model that calls them badly).
 - Web on Vercel Hobby. Stripe Connect Express onboarding for hosts;
   scheduled payout job from the ledger (`MIN_CASH_PAYOUT_MICROCENTS`, holdback for fraud window, minus credit conversions).
   Consider letting Stripe handle pricing for connected accounts (no platform Connect fees) instead of the $2/active-account plan.
@@ -373,7 +410,7 @@ balance enforcement~~ (both done in Phase 3), daily ledger roll-ups (free-tier D
 npm install          # all workspaces
 npm run setup        # writes .env with random secrets (idempotent)
 npm run orchestrator # http://localhost:8787
-npm run agent -- --backend ollama   # or mlx / vllm (openai-compat), or mock
+npm run agent -- --backend ollama   # or mlx / vllm (openai-compat), or mock; --tools auto|on|off
 npm run agent -- doctor --orchestrator wss://<host> [--json]   # read-only pre-flight check, exit 1 on failure
 npm run web          # http://localhost:3000
 npm run typecheck && npm test

@@ -118,7 +118,8 @@ export function clineSettings(baseUrl: string, model: string): string {
 /**
  * Continue `config.yaml` (provider openai + apiBase). Values are JSON strings, which YAML reads as double-quoted
  * scalars, so model ids with ":" stay intact. No autocomplete role: Continue's autocomplete wants /v1/completions,
- * which VRAMGrid doesn't serve.
+ * which VRAMGrid doesn't serve. `capabilities: tool_use` turns on Agent mode, which Continue can't detect for a
+ * model id it doesn't know.
  */
 export function continueConfig(baseUrl: string, model: string): string {
   const q = JSON.stringify;
@@ -134,7 +135,9 @@ models:
     roles:
       - chat
       - edit
-      - apply`;
+      - apply
+    capabilities:
+      - tool_use`;
 }
 
 /** Existing OpenAI SDK code: only the client construction changes. */

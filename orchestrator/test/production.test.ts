@@ -205,13 +205,14 @@ describe("/docs tool recipes", () => {
     assert.match(s, /^Model: +llama3\.2:3b$/m);
   });
 
-  it("Continue: a v1 config.yaml with an openai provider at /v1, quoted values, no autocomplete role", () => {
+  it("Continue: a v1 config.yaml with an openai provider at /v1, quoted values, no autocomplete role, tool use on", () => {
     const s = continueConfig(base, model);
     assert.match(s, /^schema: v1$/m);
     assert.match(s, /^ {4}provider: openai$/m);
     assert.match(s, /^ {4}model: "llama3\.2:3b"$/m);
     assert.match(s, /^ {4}apiBase: "https:\/\/api\.vramgrid\.com\/v1"$/m);
-    assert.deepEqual([...s.matchAll(/^ {6}- (\w+)$/gm)].map((m) => m[1]), ["chat", "edit", "apply"]);
+    assert.deepEqual([...s.matchAll(/^ {6}- (\w+)$/gm)].map((m) => m[1]), ["chat", "edit", "apply", "tool_use"]);
+    assert.match(s, /^ {4}roles:\n( {6}- \w+\n){3} {4}capabilities:\n {6}- tool_use$/m, "tool_use is a capability, not a role");
     assert.doesNotMatch(s, /	/, "YAML indentation must be spaces");
   });
 

@@ -5,12 +5,18 @@
 // debited; a request that failed delivered no answer, so it costs nothing and pays no host. An attempt that
 // produced no text (timed out, dropped, refused) is free and earns nothing. A host is paid only for the share
 // of its work the buyer paid for with bought credit (see splitDebit).
+// Tool calls: routed only to nodes that serve them, and never continued on another host once a call has started
+// (a half-written call can't be prefilled portably), so a host failing mid-call fails the request, for free.
 import {
   type FinishReason,
+  type InferFrame,
   type InferParams,
   type Usage,
   type WireMessage,
+  type WireTool,
+  type WireToolChoice,
   modelPrice,
+  needsToolSupport,
   payableMicrocents,
   priceAttempt,
   routePrice,
@@ -25,6 +31,7 @@ import { throughputSample, type Verifier } from "../nodes/verifier";
 import { creditUsage, promptTokenCap } from "../util/tokens";
 import { describeOutcome, publicOutcome, runAttempt } from "./attempt";
 import { type Reservation, SpendGuard } from "./spend-guard";
+import { type OpenAiToolCallDelta, type ToolCall, ToolCallAssembler } from "./tool-calls";
 
 export interface CompletionRequest {
   requestId: string;
@@ -36,6 +43,10 @@ export interface CompletionRequest {
   messages: WireMessage[];
   params: InferParams;
   stream: boolean;
+  /** Tool calling (normalized by the API layer: tools only when offered). */
+  tools?: WireTool[];
+  toolChoice?: WireToolChoice;
+  parallelToolCalls?: boolean;
   /** Premium route: vetted hosts only, at TRUSTED_PRICE_MULTIPLIER. */
   trusted?: boolean;
   /** Batch API work: idle hosts only, never queues, at BATCH_PRICE_MULTIPLIER. */
@@ -48,6 +59,8 @@ export interface CompletionSink {
   /** First node assigned — safe to commit to a streaming response. Called once. */
   onAssigned(): void;
   onDelta(text: string): void;
+  /** One tool-call delta, already in OpenAI's stream shape with the call id we minted. */
+  onToolCall(delta: OpenAiToolCallDelta): void;
 }
 
 /** Buyer-facing error. `message` is always written by the orchestrator, never copied from a host. */
@@ -58,12 +71,19 @@ export interface DispatchError {
   message: string;
   /** Seconds to wait before retrying, sent as Retry-After (429 and 503). */
   retryAfterSec?: number;
+  /** The request field at fault, for 400s. */
+  param?: string;
 }
+
+/** What buyers see: the wire's stop/length, plus tool_calls when the answer ends in tool calls. */
+export type ResponseFinishReason = FinishReason | "tool_calls";
 
 export interface CompletionResult {
   status: "completed" | "failed" | "client_closed";
   text: string;
-  finishReason: FinishReason | null;
+  /** Tool calls delivered, in order (empty without tools). */
+  toolCalls: ToolCall[];
+  finishReason: ResponseFinishReason | null;
   usage: Usage;
   /** Charged to the buyer for the whole request (micro-cents), debited once when it ended. 0 if it failed. */
   costMicrocents: number;
@@ -175,6 +195,7 @@ export class Dispatcher {
     const exclude = new Set<string>();
     const nodes: string[] = [];
     let delivered = "";
+    const calls = new ToolCallAssembler(req.parallelToolCalls !== false);
     let promptTokens: number | null = null;
     let completionTokens = 0;
     let attempts = 0;
@@ -184,9 +205,10 @@ export class Dispatcher {
     /** A host that called this request invalid. It gets a strike only if another host then serves it. */
     let refusedBy: NodeSession | null = null;
 
-    const result = (status: CompletionResult["status"], finishReason: FinishReason | null, error: DispatchError | null): CompletionResult => ({
+    const result = (status: CompletionResult["status"], finishReason: ResponseFinishReason | null, error: DispatchError | null): CompletionResult => ({
       status,
       text: delivered,
+      toolCalls: calls.calls,
       finishReason,
       usage: { promptTokens: promptTokens ?? 0, completionTokens },
       costMicrocents: 0, // set by settle()
@@ -202,8 +224,8 @@ export class Dispatcher {
         message: "The model host rejected this request as invalid (for example, the prompt is longer than the model's context window).",
       });
 
-    const filter = { trustedOnly: req.trusted === true, idleOnly: req.batch === true };
-    if (!this.registry.hasModel(req.model, filter)) {
+    const filter = { trustedOnly: req.trusted === true, idleOnly: req.batch === true, tools: needsToolSupport(req.messages, req.tools) };
+    if (!this.registry.hasModel(req.model, { trustedOnly: filter.trustedOnly })) {
       return result("failed", null, {
         httpStatus: 404,
         type: "invalid_request_error",
@@ -213,6 +235,19 @@ export class Dispatcher {
           : `The model '${req.model}' is not served by any connected host. See GET /v1/models.`,
       });
     }
+    if (filter.tools && !this.registry.hasModel(req.model, filter)) {
+      return result("failed", null, {
+        httpStatus: 400,
+        type: "invalid_request_error",
+        code: "unsupported_feature",
+        param: "tools",
+        message: `No host serving '${req.model}' supports tool calling right now. Use a model whose supported_parameters in GET /v1/models include "tools".`,
+      });
+    }
+    // Ollama sends a tool call only once it is complete, so a host writing a long call is silent meanwhile.
+    const toolCalling = !!req.tools?.length && req.toolChoice !== "none";
+    const firstTokenTimeoutMs = toolCalling ? Math.max(this.cfg.firstTokenTimeoutMs, this.cfg.toolCallTimeoutMs) : this.cfg.firstTokenTimeoutMs;
+    const stallTimeoutMs = toolCalling ? Math.max(this.cfg.stallTimeoutMs, this.cfg.toolCallTimeoutMs) : this.cfg.stallTimeoutMs;
 
     // Checked once, before any work. admit() then holds the request's worst-case cost until it ends.
     const buyer = req.userId;
@@ -262,19 +297,30 @@ export class Dispatcher {
         params.max_tokens = remaining;
       }
 
-      const r = await runAttempt(
-        node,
-        { type: "infer", requestId: `${req.requestId}.${attempts}`, model: req.model, messages: req.messages, params, continuation },
-        {
-          firstTokenTimeoutMs: this.cfg.firstTokenTimeoutMs,
-          stallTimeoutMs: this.cfg.stallTimeoutMs,
-          signal,
-          onChunk: (t) => {
-            delivered += t;
-            sink.onDelta(t);
-          },
+      const frame: InferFrame = { type: "infer", requestId: `${req.requestId}.${attempts}`, model: req.model, messages: req.messages, params, continuation };
+      // Only set when used, so a plain job is exactly what agents from before tool calling expect.
+      if (req.tools?.length) frame.tools = req.tools;
+      if (req.toolChoice !== undefined) frame.toolChoice = req.toolChoice;
+      if (req.parallelToolCalls !== undefined) frame.parallelToolCalls = req.parallelToolCalls;
+      const r = await runAttempt(node, frame, {
+        firstTokenTimeoutMs,
+        stallTimeoutMs,
+        signal,
+        onChunk: (t) => {
+          delivered += t;
+          sink.onDelta(t);
         },
-      );
+        onToolCalls: toolCalling
+          ? (deltas) => {
+              for (const d of deltas) {
+                const out = calls.add(d);
+                if ("error" in out) return out.error;
+                if (out.send) sink.onToolCall(out.send);
+              }
+              return null;
+            }
+          : undefined,
+      });
       const o = r.outcome;
       const done = o.kind === "done";
       // Produced no text and did not finish: free for the buyer, nothing for the host (so stalling or answering
@@ -282,12 +328,23 @@ export class Dispatcher {
       const empty = !done && r.chunkCount === 0;
       const { reported, credited } = empty
         ? { reported: null, credited: { promptTokens: 0, completionTokens: 0 } }
-        : creditUsage({ reported: done ? o.usage : null, messages: req.messages, continuation, deliveredText: r.text, chunkCount: r.chunkCount });
+        : creditUsage({
+            reported: done ? o.usage : null,
+            messages: req.messages,
+            continuation,
+            deliveredText: r.text,
+            chunkCount: r.chunkCount,
+            tools: req.tools,
+            // Calls only ever come from the last attempt: none is made after a call has started (see below).
+            toolCalls: calls.calls,
+          });
       // Buyer pays the prompt once (first attempt with output); each host is paid for its own work.
       const billPrompt = !empty && promptTokens === null;
       if (!empty) promptTokens ??= credited.promptTokens;
       completionTokens += credited.completionTokens;
-      const sample = throughputSample(r, credited.completionTokens);
+      // Not with tools: Ollama holds back a tool call (and text that might start one) and then sends it at once, so
+      // the time between chunks says nothing about decode speed and could look faster than the hardware allows.
+      const sample = req.tools?.length ? null : throughputSample(r, credited.completionTokens);
       const tps = sample?.tps ?? null;
       // A buyer's own machine serves them for free and earns nothing: no money moves, so there is
       // nothing to farm, and a host can try its own machine through the API.
@@ -325,9 +382,21 @@ export class Dispatcher {
         // Another host served what this one called invalid: the refusal was the host's fault.
         if (refusedBy) await this.registry.recordFailure(refusedBy, "refused a request another host served", req.requestId);
         if (sample !== null) await this.verifier.checkThroughput(node, req.model, sample);
-        return result("completed", o.finishReason, null);
+        return result("completed", o.finishReason === "stop" && calls.calls.length ? "tool_calls" : o.finishReason, null);
       }
       if (o.kind === "aborted") return result("client_closed", null, null);
+
+      // The buyer already has part of a tool call, which no other host can finish: fail the request (it costs nothing).
+      if (calls.calls.length) {
+        log.warn("attempt failed during a tool call; not failing over", { requestId: req.requestId, nodeId: node.id, reason: describeOutcome(o) });
+        await this.registry.recordFailure(node, describeOutcome(o), req.requestId);
+        return result("failed", null, {
+          httpStatus: 502,
+          type: "server_error",
+          code: "upstream_failed",
+          message: `The host failed while writing a tool call (${publicOutcome(o)}). Retry the request.`,
+        });
+      }
 
       exclude.add(node.id);
       if (o.kind === "error" && !o.retryable) {
@@ -405,7 +474,7 @@ export class Dispatcher {
       batch: req.batch === true,
     }).price;
     const perToken = Math.max(1, worst.completionMicrocentsPerToken);
-    const promptCost = promptTokenCap(req.messages, null) * worst.promptMicrocentsPerToken;
+    const promptCost = promptTokenCap(req.messages, null, req.tools) * worst.promptMicrocentsPerToken;
     const fromBalance = balanceMicrocents - this.guard.reservedFor(buyer);
     const fromKey = keyLimit && req.apiKeyId ? keyLimit.limitMicrocents - keyLimit.spentMicrocents - this.guard.reservedForKey(req.apiKeyId) : Infinity;
     const available = Math.min(fromBalance, fromKey);

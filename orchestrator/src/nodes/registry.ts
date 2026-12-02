@@ -23,9 +23,12 @@ export interface RouteFilter {
   trustedOnly?: boolean;
   /** Batch work: only nodes with nothing running, so it never slows interactive traffic. */
   idleOnly?: boolean;
+  /** Tool calling: only nodes that advertise it for the model (see ModelInfo.tools), so older agents never see tools. */
+  tools?: boolean;
 }
 
-const fits = (s: NodeSession, f: RouteFilter) => (!f.trustedOnly || s.trusted) && (!f.idleOnly || s.activeJobs === 0);
+const fits = (s: NodeSession, model: string, f: RouteFilter) =>
+  (!f.trustedOnly || s.trusted) && (!f.idleOnly || s.activeJobs === 0) && (!f.tools || s.servesTools(model));
 
 const HELLO_TIMEOUT_MS = 10_000;
 const TOUCH_DB_EVERY_MS = 60_000;
@@ -82,13 +85,13 @@ export class Registry extends EventEmitter {
 
   /** Any listable node (busy, paused or in cooldown included) advertising this model on this route? */
   hasModel(model: string, filter: RouteFilter = {}): boolean {
-    return this.online().some((s) => this.listable(s) && !!s.model(model) && (!filter.trustedOnly || s.trusted));
+    return this.online().some((s) => this.listable(s) && !!s.model(model) && (!filter.trustedOnly || s.trusted) && (!filter.tools || s.servesTools(model)));
   }
 
   /** Best routable node: fewest active jobs, then fastest measured tok/s, random tiebreak. */
   pick(model: string, exclude: Set<string>, filter: RouteFilter = {}): NodeSession | null {
     const now = Date.now();
-    const candidates = this.online().filter((s) => !exclude.has(s.id) && fits(s, filter) && s.isRoutable(model, this.cfg.requireVerified, now));
+    const candidates = this.online().filter((s) => !exclude.has(s.id) && fits(s, model, filter) && s.isRoutable(model, this.cfg.requireVerified, now));
     if (!candidates.length) return null;
     candidates.sort(
       (a, b) =>
@@ -130,11 +133,24 @@ export class Registry extends EventEmitter {
   /**
    * Aggregated model catalog across listable nodes (see listable()). `maxSizeBytes` is the largest weight size any
    * host reports: a node is billed by its own size, so the price shown for the largest is an upper bound.
-   * `trustedNodes` counts vetted hosts (they also serve `<id>:trusted`). `created` is when this process first
-   * listed the model, stable across calls.
+   * `trustedNodes` counts vetted hosts (they also serve `<id>:trusted`); `toolNodes` / `trustedToolNodes` those of
+   * them that serve tool calling. `created` is when this process first listed the model, stable across calls.
    */
   listModels() {
-    const byId = new Map<string, { id: string; nodes: number; available: number; trustedNodes: number; trustedAvailable: number; maxSizeBytes: number | null; created: number }>();
+    const byId = new Map<
+      string,
+      {
+        id: string;
+        nodes: number;
+        available: number;
+        trustedNodes: number;
+        trustedAvailable: number;
+        toolNodes: number;
+        trustedToolNodes: number;
+        maxSizeBytes: number | null;
+        created: number;
+      }
+    >();
     for (const s of this.online()) {
       if (!this.listable(s)) continue;
       for (const m of s.models) {
@@ -143,13 +159,16 @@ export class Registry extends EventEmitter {
           created = Math.floor(Date.now() / 1000);
           this.modelFirstSeen.set(m.id, created);
         }
-        const e = byId.get(m.id) ?? { id: m.id, nodes: 0, available: 0, trustedNodes: 0, trustedAvailable: 0, maxSizeBytes: null, created };
+        const e = byId.get(m.id) ?? { id: m.id, nodes: 0, available: 0, trustedNodes: 0, trustedAvailable: 0, toolNodes: 0, trustedToolNodes: 0, maxSizeBytes: null, created };
         const routable = s.isRoutable(m.id, this.cfg.requireVerified);
+        const tools = m.tools === true;
         e.nodes++;
         if (routable) e.available++;
+        if (tools) e.toolNodes++;
         if (s.trusted) {
           e.trustedNodes++;
           if (routable) e.trustedAvailable++;
+          if (tools) e.trustedToolNodes++;
         }
         if (m.sizeBytes && m.sizeBytes > (e.maxSizeBytes ?? 0)) e.maxSizeBytes = m.sizeBytes;
         byId.set(m.id, e);
@@ -272,7 +291,7 @@ export class Registry extends EventEmitter {
           break;
         }
         case "chunk":
-          session.onChunk(frame.requestId, frame.content);
+          session.onChunk(frame.requestId, frame.content, frame.toolCalls);
           break;
         case "done":
           session.onDone(frame.requestId, frame.finishReason, frame.usage);

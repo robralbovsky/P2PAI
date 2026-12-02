@@ -9,6 +9,9 @@ import {
   DEFAULT_BATCH_RETENTION_MS,
   DEFAULT_MAX_CONCURRENT_PER_USER,
   DEFAULT_RATE_LIMIT_RPM,
+  DEFAULT_TOOL_CALL_TIMEOUT_MS,
+  MAX_TOOLS,
+  MAX_TOOLS_JSON_BYTES,
 } from "@p2pai/shared/limits";
 import { BATCH_PRICE_MULTIPLIER, TRUSTED_PRICE_MULTIPLIER, TRUSTED_SUFFIX } from "@p2pai/shared/pricing";
 import { SnippetTabs } from "@/components/client";
@@ -41,6 +44,9 @@ export default async function DocsPage() {
   const models = await getModels();
   // Examples use a model the grid serves right now, so they work when pasted.
   const model = models?.find((m) => (m.p2p?.available_hosts ?? 0) > 0)?.id ?? models?.[0]?.id ?? DEFAULT_MODEL;
+  // Coding agents need tool calling, so their recipes use a model a host serves it for, when there is one.
+  const toolModels = models?.filter((m) => m.supported_parameters?.includes("tools")) ?? [];
+  const agentModel = toolModels.find((m) => (m.p2p?.available_hosts ?? 0) > 0)?.id ?? toolModels[0]?.id ?? model;
   const base = `${PUBLIC_API_URL}/v1`;
   const tabs = [
     { label: "Python · streaming", code: pythonSdk(PUBLIC_API_URL, model), hint: "pip install openai · set P2P_API_KEY to your key" },
@@ -53,17 +59,17 @@ export default async function DocsPage() {
   const toolTabs = [
     {
       label: "OpenCode",
-      code: opencodeConfig(PUBLIC_API_URL, model),
+      code: opencodeConfig(PUBLIC_API_URL, agentModel),
       hint: "Save as opencode.jsonc in your project (or ~/.config/opencode/opencode.json) and set P2P_API_KEY to your key. Format: opencode.ai/docs/providers, \"Custom\".",
     },
     {
       label: "Cline / Roo Code",
-      code: clineSettings(PUBLIC_API_URL, model),
+      code: clineSettings(PUBLIC_API_URL, agentModel),
       hint: "Extension settings → API Provider → OpenAI Compatible, then fill in the fields. Paste your own key.",
     },
     {
       label: "Continue",
-      code: continueConfig(PUBLIC_API_URL, model),
+      code: continueConfig(PUBLIC_API_URL, agentModel),
       hint: "Add to your config.yaml (local config: ~/.continue/config.yaml) and paste your own key. Keep the file out of git.",
     },
     { label: "Python (openai)", code: pythonClient(PUBLIC_API_URL, model), hint: `pip install openai. ${sdkEnvHint}` },
@@ -141,13 +147,27 @@ export default async function DocsPage() {
       <Section id="tools" title="Connect your tools">
         <p className="mb-4 text-sm text-zinc-400">
           Anything that takes an OpenAI-compatible base URL works with <Code>{base}</Code>, a VRAMGrid key and a model id from{" "}
-          <Code>/v1/models</Code>. Copy a config below; the examples use <Code>{model}</Code>.
+          <Code>/v1/models</Code>. Copy a config below; the coding-agent examples use <Code>{agentModel}</Code>.
         </p>
         <Notice>
-          <b className="font-medium">Coding agents need tool calling, which VRAMGrid doesn&apos;t support yet.</b> A request that includes{" "}
-          <Code>tools</Code> gets a 400 <Code>unsupported_feature</Code>. Roo Code requires native tool calling and OpenCode&apos;s agents are
-          built on it, so both fail until it ships. In Continue, Chat and Edit work; Agent mode needs tools. Cline works only if your version
-          doesn&apos;t send native tool definitions. The SDK recipes work today.
+          <b className="font-medium">Coding agents need a model with tool calling.</b> Roo Code, OpenCode, Cline and Continue&apos;s Agent mode
+          send <Code>tools</Code> with their requests. VRAMGrid serves OpenAI tool calling on models whose <Code>supported_parameters</Code>{" "}
+          in <Code>/v1/models</Code> include <Code>tools</Code>
+          {toolModels.length ? (
+            <>
+              {" "}
+              (right now:{" "}
+              {toolModels.slice(0, 6).map((m, i) => (
+                <span key={m.id}>
+                  {i ? ", " : ""}
+                  <Code>{m.id}</Code>
+                </span>
+              ))}
+              {toolModels.length > 6 ? ", …" : ""})
+            </>
+          ) : null}
+          . With any other model, a request with tools is a 400 <Code>unsupported_feature</Code>. Small models call tools less reliably than
+          large ones, so pick the largest one that is fast enough. Continue&apos;s Chat and Edit modes and the SDK recipes need no tools.
         </Notice>
         <div className="mt-6">
           <SnippetTabs tabs={toolTabs} />
@@ -159,7 +179,7 @@ export default async function DocsPage() {
           head={["Endpoint", "Status", "Notes"]}
           rows={[
             [<Code key="m">GET /v1/models</Code>, <Yes key="y" />, "Live catalog. Each model has OpenRouter-style pricing (USD per token) and host counts in p2p."],
-            [<Code key="c">POST /v1/chat/completions</Code>, <Yes key="y" />, "Streaming and non-streaming. See below for supported parameters."],
+            [<Code key="c">POST /v1/chat/completions</Code>, <Yes key="y" />, "Streaming and non-streaming, with tool calling. See below for supported parameters."],
             [<Code key="f">/v1/files</Code>, <Yes key="y" />, "POST (purpose batch, JSONL), GET, GET …/content, DELETE. Batch input only."],
             [
               <Code key="b">/v1/batches</Code>,
@@ -180,13 +200,29 @@ export default async function DocsPage() {
           head={["Parameter", "Support"]}
           rows={[
             [<Code key="1">model</Code>, <>Any id from <Code>/v1/models</Code>. Add <Code>{TRUSTED_SUFFIX}</Code> to run only on vetted hosts, at {TRUSTED_PRICE_MULTIPLIER}x the price.</>],
-            [<Code key="2">messages</Code>, <>Roles system, developer (treated as system), user, assistant. Content as a string or text parts.</>],
+            [
+              <Code key="2">messages</Code>,
+              <>
+                Roles system, developer (treated as system), user, assistant (with <Code>tool_calls</Code>) and tool (with{" "}
+                <Code>tool_call_id</Code>). Content as a string or text parts.
+              </>,
+            ],
             [<Code key="3">stream, stream_options.include_usage</Code>, <Yes key="y" />],
             [<Code key="4">temperature, top_p, seed, stop (up to 4), presence_penalty, frequency_penalty</Code>, <Yes key="y" />],
             [<Code key="5">max_tokens, max_completion_tokens</Code>, <>Yes. Lowered to what your balance covers when needed (finish_reason length).</>],
             [<Code key="6">n</Code>, <>Only 1. Anything else is a 400.</>],
             [<Code key="7">response_format</Code>, <>Only <Code>{`{"type": "text"}`}</Code>. JSON mode (<Code>json_object</Code>) and structured outputs (<Code>json_schema</Code>) are a 400.</>],
-            [<Code key="8">tools, functions, tool messages</Code>, <>Not supported yet (400).</>],
+            [
+              <Code key="8">tools, tool_choice, parallel_tool_calls</Code>,
+              <>
+                Yes, on models whose <Code>supported_parameters</Code> in <Code>/v1/models</Code> include <Code>tools</Code> (otherwise a 400
+                with <Code>param</Code> tools). Function tools only: up to {MAX_TOOLS}, {MAX_TOOLS_JSON_BYTES / 1024} KiB of JSON in all.{" "}
+                <Code>tool_choice</Code> none, auto, required or a named function; on Ollama hosts, required is best effort and a named
+                function is the only tool the model sees. <Code>parallel_tool_calls: false</Code> keeps the first call. <Code>strict</Code> is
+                accepted but not enforced: check arguments before you use them.
+              </>,
+            ],
+            [<Code key="8b">functions, function_call</Code>, <>Legacy function calling: not supported (400). Use tools.</>],
             [<Code key="9">image or audio content parts</Code>, <>Not supported yet (400).</>],
             [<Code key="10">logprobs, top_logprobs</Code>, <>Not supported: <Code>logprobs: true</Code> or any <Code>top_logprobs</Code> is a 400. <Code>logprobs: false</Code> or null is fine.</>],
             [<Code key="11">anything else</Code>, <>Accepted and ignored (for example user, metadata, logit_bias).</>],
@@ -208,12 +244,24 @@ export default async function DocsPage() {
             <Code>choices</Code>, as OpenAI sends it.
           </li>
           <li>
+            Tool calls stream in <Code>delta.tool_calls</Code>, one call delta per chunk: the first chunk of each call carries its{" "}
+            <Code>index</Code>, <Code>id</Code>, <Code>type</Code> and <Code>function.name</Code>, later chunks append to{" "}
+            <Code>function.arguments</Code>. The answer ends with <Code>finish_reason: &quot;tool_calls&quot;</Code>. Without streaming they
+            come in <Code>message.tool_calls</Code>, with <Code>content: null</Code> when there is no text.
+          </li>
+          <li>
+            Some hosts send a tool call only once it is complete, so with <Code>tools</Code> a host may stay quiet for up to{" "}
+            {DEFAULT_TOOL_CALL_TIMEOUT_MS / 1000} seconds (for example while it writes a whole file as an argument) before it counts as
+            stalled. Keepalive comments continue meanwhile.
+          </li>
+          <li>
             Lines starting with <Code>:</Code> are keepalive comments, sent every 15 seconds (for example while a host loads a model).
             SSE clients ignore them.
           </li>
           <li>
             If a host drops mid-answer, another host continues from the text already sent, on the same response id. If every attempt fails, the stream
-            ends with an <Code>{`{"error": {…}}`}</Code> event and then <Code>data: [DONE]</Code>.
+            ends with an <Code>{`{"error": {…}}`}</Code> event and then <Code>data: [DONE]</Code>. A host that drops after it started a tool call
+            is not replaced (no other host can finish its call): the request ends with that error (502 upstream_failed) and costs nothing. Retry it.
           </li>
           <li>
             Non-streaming requests still running after 60 seconds get their <Code>200</Code> status early and then newlines until the JSON is ready
@@ -254,7 +302,7 @@ export default async function DocsPage() {
         <Table
           head={["Status", "type / code", "Meaning", "Retry?"]}
           rows={[
-            ["400", "invalid_request_error / null, unsupported_feature", "Bad body, or a feature listed as unsupported above.", "No, fix the request"],
+            ["400", "invalid_request_error / null, unsupported_feature", "Bad body, a feature listed as unsupported above, or tools for a model no tool-calling host serves (param tools).", "No, fix the request"],
             ["400", "invalid_request_error / invalid_request", "The host rejected the request, and so did a second host if one was free (for example, the prompt is too long for the model). Not charged.", "No"],
             ["401", "invalid_request_error / invalid_api_key", "Missing, unknown or revoked key.", "No"],
             ["402", "insufficient_quota / insufficient_quota", "Balance empty, or too low for this request.", "After adding credits"],
@@ -264,7 +312,7 @@ export default async function DocsPage() {
             ["413", "invalid_request_error", "Body too large.", "No"],
             ["429", "requests / rate_limit_exceeded", "Per-key rate or per-account concurrency limit.", "Yes, after Retry-After"],
             ["500", "server_error / internal_error", "Our side failed.", "Yes"],
-            ["502", "server_error / upstream_failed", "Every host attempt failed. Not charged.", "Yes"],
+            ["502", "server_error / upstream_failed", "Every host attempt failed, or a host failed while writing a tool call. Not charged.", "Yes"],
             ["503", "server_error / no_capacity, upstream_failed, service_unavailable", "No free host, or the API is restarting.", "Yes, after Retry-After"],
           ]}
         />
@@ -284,6 +332,7 @@ export default async function DocsPage() {
             produced part of an answer first. A host that times out or drops before its first token costs nothing either.
           </li>
           <li>The prompt is billed once, even when another host has to take over mid-answer.</li>
+          <li>Tool definitions and earlier tool calls and results are part of the prompt; tool calls the model writes are completion tokens.</li>
           <li>If you disconnect before the end, you pay for the tokens generated until then.</li>
         </ul>
       </Section>
