@@ -12,7 +12,7 @@ import { measuredTps, runAttempt, describeOutcome, type AttemptResult } from "..
 import { log } from "../log";
 import { newId } from "../util/ids";
 import { creditUsage } from "../util/tokens";
-import { ceilingTps, fitsInMemory } from "./hardware-profiles";
+import { ceilingTps, claimedAccelerator, fitsInMemory } from "./hardware-profiles";
 import type { Registry } from "./registry";
 import type { NodeSession } from "./session";
 
@@ -119,7 +119,7 @@ export class Verifier {
     if (ceiling !== null && tps > ceiling * this.cfg.spoofTolerance && quarantineEligible(sample)) {
       await this.registry.quarantine(
         s,
-        `measured ${tps.toFixed(1)} tok/s on ${modelId} exceeds physical ceiling ${ceiling.toFixed(1)} tok/s for claimed ${s.hardware.chip}`,
+        `measured ${tps.toFixed(1)} tok/s on ${modelId} exceeds physical ceiling ${ceiling.toFixed(1)} tok/s for claimed ${claimedAccelerator(s.hardware)}`,
       );
       return false;
     }

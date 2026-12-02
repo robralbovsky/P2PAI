@@ -70,7 +70,8 @@ const REQUIREMENTS: { label: string; value: ReactNode }[] = [
     value: (
       <>
         On connect the network runs a short test on your smallest model: it must echo a random code and reach ≥ 3 tok/s, measured
-        server-side. Only verified machines get paid traffic. Re-runs every 6 h and when your model list changes.
+        server-side. Only verified machines get paid traffic. Re-runs every 6 h and when your model list changes. A machine measured
+        faster than the memory bandwidth of its reported Apple chip or NVIDIA GPU allows is quarantined.
       </>
     ),
   },
@@ -316,7 +317,7 @@ export function SecurityFaq({ repoUrl, wsUrl }: { repoUrl: string; wsUrl: string
           By default it serves whenever it is connected. With <C>--require-idle 5</C> it takes jobs only after 5 minutes without keyboard or
           mouse input (macOS and Windows; on Linux this needs <C>xprintidle</C> under X11, otherwise only the load check applies) and pauses
           while the 1-minute load average is above 85% of your cores (not measured on Windows). MacBooks pause on battery unless you pass{" "}
-          <C>--allow-battery</C>. Verification runs use your smallest model and at most 128 tokens.
+          <C>--allow-battery</C>. Verification runs use your smallest model and at most 256 tokens.
         </p>
       ),
       src: ["host-agent/src/idle.ts", "orchestrator/src/nodes/verifier.ts"],

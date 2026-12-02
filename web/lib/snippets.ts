@@ -1,4 +1,4 @@
-// Copy-paste snippets shown on the dashboards. Pure functions (no React) so they are unit-tested
+// Copy-paste snippets shown on the dashboards and /docs. Pure functions (no React) so they are unit-tested
 // from orchestrator/test/production.test.ts.
 
 const PROMPT = "Explain P2P inference in one sentence.";
@@ -83,6 +83,82 @@ const stream = await client.chat.completions.create({
   stream: true,
 });
 for await (const chunk of stream) process.stdout.write(chunk.choices[0]?.delta?.content ?? "");`;
+}
+
+// ── "Connect your tools" on /docs: config for coding tools that take an OpenAI-compatible base URL ──────────────
+
+/** OpenCode `opencode.jsonc`, custom provider as in opencode.ai/docs/providers ("Custom"); the key comes from P2P_API_KEY. */
+export function opencodeConfig(baseUrl: string, model: string): string {
+  const config = {
+    $schema: "https://opencode.ai/config.json",
+    providers: {
+      vramgrid: {
+        name: "VRAMGrid",
+        env: ["P2P_API_KEY"],
+        package: "@opencode/ai/providers/openai-compatible",
+        settings: { baseURL: `${baseUrl}/v1` },
+        models: { [model]: { name: model } },
+      },
+    },
+    model: `vramgrid/${model}`,
+  };
+  return JSON.stringify(config, null, 2);
+}
+
+/** Cline and Roo Code: the same four fields in Settings, under the "OpenAI Compatible" provider. */
+export function clineSettings(baseUrl: string, model: string): string {
+  return [
+    "API Provider:  OpenAI Compatible",
+    `Base URL:      ${baseUrl}/v1`,
+    "API Key:       sk-p2p-...",
+    `Model:         ${model}`,
+  ].join("\n");
+}
+
+/**
+ * Continue `config.yaml` (provider openai + apiBase). Values are JSON strings, which YAML reads as double-quoted
+ * scalars, so model ids with ":" stay intact. No autocomplete role: Continue's autocomplete wants /v1/completions,
+ * which VRAMGrid doesn't serve.
+ */
+export function continueConfig(baseUrl: string, model: string): string {
+  const q = JSON.stringify;
+  return `name: VRAMGrid
+version: 1.0.0
+schema: v1
+models:
+  - name: ${q(`VRAMGrid ${model}`)}
+    provider: openai
+    model: ${q(model)}
+    apiBase: ${q(`${baseUrl}/v1`)}
+    apiKey: ${q("sk-p2p-...")}
+    roles:
+      - chat
+      - edit
+      - apply`;
+}
+
+/** Existing OpenAI SDK code: only the client construction changes. */
+export function pythonClient(baseUrl: string, model: string): string {
+  return `import os
+from openai import OpenAI
+
+client = OpenAI(
+    base_url="${baseUrl}/v1",
+    api_key=os.environ["P2P_API_KEY"],
+)
+# The rest of your code stays the same; use a model id from /v1/models.
+reply = client.chat.completions.create(model="${model}", messages=[{"role": "user", "content": "Hi"}])`;
+}
+
+export function nodeClient(baseUrl: string, model: string): string {
+  return `import OpenAI from "openai";
+
+const client = new OpenAI({
+  baseURL: "${baseUrl}/v1",
+  apiKey: process.env.P2P_API_KEY,
+});
+// The rest of your code stays the same; use a model id from /v1/models.
+const reply = await client.chat.completions.create({ model: "${model}", messages: [{ role: "user", content: "Hi" }] });`;
 }
 
 export interface HostSetupSteps {

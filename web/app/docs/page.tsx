@@ -12,10 +12,21 @@ import {
 } from "@p2pai/shared/limits";
 import { BATCH_PRICE_MULTIPLIER, TRUSTED_PRICE_MULTIPLIER, TRUSTED_SUFFIX } from "@p2pai/shared/pricing";
 import { SnippetTabs } from "@/components/client";
-import { Card, td, th } from "@/components/ui";
+import { Card, Notice, td, th } from "@/components/ui";
 import { PUBLIC_API_URL } from "@/lib/env";
 import { getModels } from "@/lib/orchestrator";
-import { curlUnix, curlWindowsCmd, nodeSdk, pythonSdk, pythonSdkNonStream } from "@/lib/snippets";
+import {
+  clineSettings,
+  continueConfig,
+  curlUnix,
+  curlWindowsCmd,
+  nodeClient,
+  nodeSdk,
+  opencodeConfig,
+  pythonClient,
+  pythonSdk,
+  pythonSdkNonStream,
+} from "@/lib/snippets";
 
 export const dynamic = "force-dynamic";
 export const metadata = {
@@ -38,6 +49,26 @@ export default async function DocsPage() {
     { label: "cURL", code: curlUnix(PUBLIC_API_URL, model), hint: "macOS / Linux shell" },
     { label: "Windows (cmd)", code: curlWindowsCmd(PUBLIC_API_URL, model), hint: "Command Prompt. In PowerShell, run `cmd` first." },
   ];
+  const sdkEnvHint = `Or change no code at all: both SDKs read OPENAI_BASE_URL (${base}) and OPENAI_API_KEY (your VRAMGrid key) from the environment.`;
+  const toolTabs = [
+    {
+      label: "OpenCode",
+      code: opencodeConfig(PUBLIC_API_URL, model),
+      hint: "Save as opencode.jsonc in your project (or ~/.config/opencode/opencode.json) and set P2P_API_KEY to your key. Format: opencode.ai/docs/providers, \"Custom\".",
+    },
+    {
+      label: "Cline / Roo Code",
+      code: clineSettings(PUBLIC_API_URL, model),
+      hint: "Extension settings → API Provider → OpenAI Compatible, then fill in the fields. Paste your own key.",
+    },
+    {
+      label: "Continue",
+      code: continueConfig(PUBLIC_API_URL, model),
+      hint: "Add to your config.yaml (local config: ~/.continue/config.yaml) and paste your own key. Keep the file out of git.",
+    },
+    { label: "Python (openai)", code: pythonClient(PUBLIC_API_URL, model), hint: `pip install openai. ${sdkEnvHint}` },
+    { label: "Node.js (openai)", code: nodeClient(PUBLIC_API_URL, model), hint: `npm install openai. ${sdkEnvHint}` },
+  ];
 
   return (
     <div className="mx-auto max-w-4xl space-y-14 pb-10">
@@ -51,6 +82,7 @@ export default async function DocsPage() {
         <nav className="mt-5 flex flex-wrap gap-x-5 gap-y-2 text-sm text-sky-400">
           {[
             ["#quickstart", "Quickstart"],
+            ["#tools", "Connect your tools"],
             ["#endpoints", "Endpoints"],
             ["#chat", "Chat completions"],
             ["#streaming", "Streaming"],
@@ -104,6 +136,22 @@ export default async function DocsPage() {
           The examples use <Code>{model}</Code>, a model the grid serves right now. Keep your key on a server: the API accepts browser calls from any
           origin, so a key shipped in a public web page can be used by anyone who reads it. Give such keys a spend limit.
         </p>
+      </Section>
+
+      <Section id="tools" title="Connect your tools">
+        <p className="mb-4 text-sm text-zinc-400">
+          Anything that takes an OpenAI-compatible base URL works with <Code>{base}</Code>, a VRAMGrid key and a model id from{" "}
+          <Code>/v1/models</Code>. Copy a config below; the examples use <Code>{model}</Code>.
+        </p>
+        <Notice>
+          <b className="font-medium">Coding agents need tool calling, which VRAMGrid doesn&apos;t support yet.</b> A request that includes{" "}
+          <Code>tools</Code> gets a 400 <Code>unsupported_feature</Code>. Roo Code requires native tool calling and OpenCode&apos;s agents are
+          built on it, so both fail until it ships. In Continue, Chat and Edit work; Agent mode needs tools. Cline works only if your version
+          doesn&apos;t send native tool definitions. The SDK recipes work today.
+        </Notice>
+        <div className="mt-6">
+          <SnippetTabs tabs={toolTabs} />
+        </div>
       </Section>
 
       <Section id="endpoints" title="Endpoints">

@@ -36,7 +36,7 @@ Read it before changing anything; update it when a decision changes.
 | `host-agent/`   | CLI run by hosts. Detects hardware, connects **outbound** over WebSocket (no open ports, NAT-safe), reports idle status, runs inference against a local backend. `doctor` subcommand (`src/doctor.ts`): read-only pre-flight check with fixes per failure. |
 | `web/`          | Next.js 16 + Tailwind 4 + Supabase Auth. Landing, Host dashboard, Buyer dashboard. Reads/writes Supabase directly under RLS. The service-role key is used only by the Stripe webhook (`lib/supabase/admin.ts`). |
 | `shared/`       | Wire protocol (zod), key/token generation + hashing (`@p2pai/shared/keys`, server-only), pricing (`@p2pai/shared/pricing`), published API limits (`@p2pai/shared/limits`: orchestrator defaults and the numbers the web quotes). One source of truth for every workspace. |
-| `supabase/migrations/` | Postgres schema + RLS, numbered and idempotent (`001_init.sql`, `002_stripe_credits.sql`, `003_starter_credits.sql`, `004_credit_spending.sql`, `005_host_earnings.sql`, `006_trusted_hosts_and_batches.sql`, `007_key_spend_limits.sql`, `008_api_hardening.sql`), pasted into the Supabase SQL editor in order; the orchestrator never runs DDL. Tests apply every file. |
+| `supabase/migrations/` | Postgres schema + RLS, numbered and idempotent (`001_init.sql`, `002_stripe_credits.sql`, `003_starter_credits.sql`, `004_credit_spending.sql`, `005_host_earnings.sql`, `006_trusted_hosts_and_batches.sql`, `007_key_spend_limits.sql`, `008_api_hardening.sql`, `009_referral_attribution.sql`), pasted into the Supabase SQL editor in order; the orchestrator never runs DDL. Tests apply every file. |
 
 ### Key decisions (and why)
 1. **TypeScript everywhere (Node ≥ 22.13).** One language, one toolchain, shared protocol types.
@@ -56,7 +56,10 @@ Read it before changing anything; update it when a decision changes.
    so it cannot special-case it.
 6. **Physics-based anti-spoofing.** Decode speed is bounded by memory bandwidth:
    `max tok/s ≈ bandwidth_GBps / model_size_GB`. The orchestrator measures tok/s itself (wall-clock,
-   server side) on every job and benchmark and compares it to the ceiling for the *claimed* chip. A
+   server side) on every job and benchmark and compares it to the ceiling for the *claimed* hardware: the Apple chip,
+   else the NVIDIA GPUs nvidia-smi reports (summed for multi-GPU; RTX 30/40/50, RTX A4000–A6000 and datacenter HBM by name,
+   any other NVIDIA card `UNKNOWN_CUDA_BANDWIDTH` = 1800 GB/s), else no check (AMD, CPU-only). Table rule: real peak
+   bandwidth ≤ table × `spoofTolerance` for every card a name covers (laptop parts, memory variants), so honest hosts can't trip it. A
    node faster than physically possible for its claimed hardware is quarantined, but only on a sample of
    ≥ 32 completion tokens over ≥ 500 ms of decode (shorter bursts are skewed by chunk coalescing; they still update
    tok/s). Gemma 4 E2B/E4B count as 2.5/3.5 GB of dense weights (their file is mostly Per-Layer Embedding tables,
@@ -102,7 +105,7 @@ Read it before changing anything; update it when a decision changes.
     against the agent's code: update it when the agent or protocol changes); signed in it is the host dashboard.
     Live network status (landing strip, `/host` pill, `components/grid-status.tsx`) comes from `/api/grid`, a CDN-cached (15 s)
     proxy of `/health` (`nodesOnline`, `nodesVerified`, `nodesAvailable`, `models`), re-validated in the browser (`web/lib/grid.ts`).
-    Orchestrator down → "status unavailable" with no counts, never "0 nodes". Public `/api/*` proxies skip `proxy.ts` (no Set-Cookie).
+    Orchestrator down → "status unavailable" with no counts, never "0 nodes". Public `/api/*` proxies skip `proxy.ts` (no Set-Cookie); pages pass through it (session refresh, `/buyer` guard, `?ref=` capture, decision 20).
 
 14. **Credits only go up through one function.** Stripe Checkout (`web/app/api/stripe/*`): the checkout route takes
     the user from the Supabase session and the Price from env (`STRIPE_PRICE_<pack>`: 5, 10, 25, 50, 100; a pack is offered only if its env var is set; the client sends only a pack id).
@@ -189,6 +192,15 @@ Read it before changing anything; update it when a decision changes.
     - Batch files: per-key rate limit on POSTs and `P2P_BATCH_MAX_STORAGE_BYTES` per account (uploads, batch creation, and
       the runner before each line), counted by `Store.batchStorageBytes`.
     - The public reference is `web/app/docs/page.tsx` (limits from `@p2pai/shared/limits`); update it with any API change.
+      Its "Connect your tools" recipes (OpenCode, Cline / Roo Code, Continue, OpenAI SDKs) are pure functions in
+      `web/lib/snippets.ts`; the callout there says which agent modes need tool calling (400 until it ships): keep it true.
+
+20. **Referral attribution is recorded, not paid** (`009_referral_attribution.sql`, `web/lib/referral.ts`). `proxy.ts` keeps a
+    `?ref=<code>` from any page (`[A-Za-z0-9_-]{1,32}`, anything else dropped) in the HttpOnly `vramgrid_ref` cookie (30 days, last
+    click wins) and, on the first signed-in request that carries it, sets `profiles.referred_by` under RLS if it is still null, then
+    clears the cookie. A user's code is their id without hyphens (shown on `/host`). The column is set once for every role (trigger),
+    `referred_at` is stamped by that trigger, and self-referral is a check violation. Post-beta rev-share must decide whether
+    referrals attached long after `profiles.created_at` count.
 
 ### Request lifecycle
 1. Buyer sends `POST /v1/chat/completions` with `Authorization: Bearer <api key>` (stored as SHA-256). A `:trusted`
@@ -340,6 +352,8 @@ balance enforcement~~ (both done in Phase 3), daily ledger roll-ups (free-tier D
 - ✅ API hardening before external traffic (`008_api_hardening.sql`, decision 19): failed requests free, buyer-safe errors,
   Retry-After, non-streaming keepalive, verified-only catalog, open CORS on `/v1/*`, batch storage cap, `/docs` page,
   un-revokable keys, 30-day usage view.
+- ✅ Growth prep: NVIDIA / CUDA decode ceilings (decision 6), `?ref=` referral attribution (`009`, decision 20, nothing paid yet),
+  "Connect your tools" recipes on `/docs`. Next: tool calling (OpenCode, Roo Code and agent modes need it), referral settlement.
 - Web on Vercel Hobby. Stripe Connect Express onboarding for hosts;
   scheduled payout job from the ledger (`MIN_CASH_PAYOUT_MICROCENTS`, holdback for fraud window, minus credit conversions).
   Consider letting Stripe handle pricing for connected accounts (no platform Connect fees) instead of the $2/active-account plan.

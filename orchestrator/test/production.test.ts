@@ -11,7 +11,21 @@ import { SqliteStore } from "../src/db/sqlite";
 import { parseFoundingSlots } from "../../web/lib/founding";
 import { safeNextPath } from "../../web/lib/safe-next";
 import { gridHeadline, parseGridResponse, parseGridStatus, unreachableGrid } from "../../web/lib/grid";
-import { curlUnix, curlWindowsCmd, hostBackgroundCommands, hostSetupSteps, nodeSdk, pythonSdk, pythonSdkNonStream } from "../../web/lib/snippets";
+import { REF_COOKIE, isOwnReferralCode, parseReferralCode, referralCodeFor, referralLink } from "../../web/lib/referral";
+import {
+  clineSettings,
+  continueConfig,
+  curlUnix,
+  curlWindowsCmd,
+  hostBackgroundCommands,
+  hostSetupSteps,
+  nodeClient,
+  nodeSdk,
+  opencodeConfig,
+  pythonClient,
+  pythonSdk,
+  pythonSdkNonStream,
+} from "../../web/lib/snippets";
 
 process.env.P2P_SKIP_DOTENV = "1";
 const { config } = await import("../src/config");
@@ -166,6 +180,71 @@ describe("dashboard snippets", () => {
     const parsed = JSON.parse(arg.replace(/\\"/g, '"'));
     assert.equal(parsed.stream, true);
     assert.equal(parsed.messages[0].role, "user");
+  });
+});
+
+describe("/docs tool recipes", () => {
+  const base = "https://api.vramgrid.com";
+  const model = "llama3.2:3b";
+
+  it("OpenCode: a custom provider at /v1 with the key from P2P_API_KEY, selected as the default model", () => {
+    const c = JSON.parse(opencodeConfig(base, model));
+    assert.equal(c.$schema, "https://opencode.ai/config.json");
+    const p = c.providers.vramgrid;
+    assert.equal(p.package, "@opencode/ai/providers/openai-compatible");
+    assert.equal(p.settings.baseURL, "https://api.vramgrid.com/v1");
+    assert.deepEqual(p.env, ["P2P_API_KEY"]);
+    assert.deepEqual(Object.keys(p.models), [model]);
+    assert.equal(c.model, "vramgrid/llama3.2:3b");
+  });
+
+  it("Cline / Roo Code: the OpenAI Compatible fields", () => {
+    const s = clineSettings(base, model);
+    assert.match(s, /^API Provider: +OpenAI Compatible$/m);
+    assert.match(s, /^Base URL: +https:\/\/api\.vramgrid\.com\/v1$/m);
+    assert.match(s, /^Model: +llama3\.2:3b$/m);
+  });
+
+  it("Continue: a v1 config.yaml with an openai provider at /v1, quoted values, no autocomplete role", () => {
+    const s = continueConfig(base, model);
+    assert.match(s, /^schema: v1$/m);
+    assert.match(s, /^ {4}provider: openai$/m);
+    assert.match(s, /^ {4}model: "llama3\.2:3b"$/m);
+    assert.match(s, /^ {4}apiBase: "https:\/\/api\.vramgrid\.com\/v1"$/m);
+    assert.deepEqual([...s.matchAll(/^ {6}- (\w+)$/gm)].map((m) => m[1]), ["chat", "edit", "apply"]);
+    assert.doesNotMatch(s, /	/, "YAML indentation must be spaces");
+  });
+
+  it("SDK clients point at /v1 and read the key from the environment", () => {
+    assert.match(pythonClient(base, model), /base_url="https:\/\/api\.vramgrid\.com\/v1",\n {4}api_key=os\.environ\["P2P_API_KEY"\]/);
+    assert.match(pythonClient(base, model), /model="llama3\.2:3b"/);
+    assert.match(nodeClient(base, model), /baseURL: "https:\/\/api\.vramgrid\.com\/v1",\n {2}apiKey: process\.env\.P2P_API_KEY/);
+  });
+});
+
+describe("referral codes (web/lib/referral.ts)", () => {
+  const userId = "3f2a9c1e-7b4d-4e8a-9c0f-1a2b3c4d5e6f";
+
+  it("accepts [A-Za-z0-9_-]{1,32} and drops anything else instead of trimming it into another code", () => {
+    assert.equal(REF_COOKIE, "vramgrid_ref");
+    assert.equal(parseReferralCode("creator_01-x"), "creator_01-x");
+    assert.equal(parseReferralCode("  abc  "), "abc", "surrounding whitespace is not part of a code");
+    for (const bad of [null, undefined, "", "a b", "abc<script>", "é", "x".repeat(33), "a/b", "a.b"]) {
+      assert.equal(parseReferralCode(bad), null, String(bad));
+    }
+  });
+
+  it("a user's own code is their id without hyphens, fits the format, and is recognised case-insensitively", () => {
+    const code = referralCodeFor(userId);
+    assert.equal(code, "3f2a9c1e7b4d4e8a9c0f1a2b3c4d5e6f");
+    assert.equal(parseReferralCode(code), code);
+    assert.equal(isOwnReferralCode(code.toUpperCase(), userId), true);
+    assert.equal(isOwnReferralCode("someone-else", userId), false);
+  });
+
+  it("links to the site's home page with ?ref=", () => {
+    assert.equal(referralLink(new URL("https://vramgrid.com"), "abc"), "https://vramgrid.com/?ref=abc");
+    assert.equal(referralLink("https://preview.example.app/some/path", "abc"), "https://preview.example.app/?ref=abc");
   });
 });
 

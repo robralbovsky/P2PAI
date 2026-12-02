@@ -4,6 +4,7 @@ import { after, before, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import type { PGlite } from "@electric-sql/pglite";
 import { HOST_CREDIT_BONUS, HOST_PAYOUT_SHARE, STARTER_CREDIT_MICROCENTS as STARTER } from "@p2pai/shared/pricing";
+import { referralCodeFor } from "../../web/lib/referral";
 import { applyMigrations, asServiceRole, asUser, createUsers, startPglite } from "./pglite";
 
 const ALICE = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"; // host
@@ -479,5 +480,69 @@ describe("API hardening (008_api_hardening.sql)", () => {
     await applyMigrations(db);
     await assert.rejects(q("update api_keys set revoked_at = null where id = 'kb'"), /cannot be restored/);
     await asUser(db, BOB, async () => assert.equal((await q("select requests from buyer_usage_30d")).rows.length, 1));
+  });
+});
+
+describe("Referral attribution (009_referral_attribution.sql)", () => {
+  let db: PGlite;
+  const q = (sql: string, params: unknown[] = []) => db.query<Record<string, unknown>>(sql, params);
+  const CAROL = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+  const profile = async (id: string) => (await q("select referred_by, referred_at from profiles where id = $1", [id])).rows[0]!;
+  // What web/proxy.ts sends: the update only matches while referred_by is still null.
+  const attach = (code: string) => q("update profiles set referred_by = $1 where id = (select auth.uid()) and referred_by is null", [code]);
+
+  before(async () => {
+    ({ db } = await startPglite());
+    await createUsers(db, [ALICE, BOB, CAROL]);
+  });
+  after(() => db.close());
+
+  it("new accounts have no referrer; the owner can set one, and the time it was attached is stamped", async () => {
+    assert.deepEqual(await profile(BOB), { referred_by: null, referred_at: null });
+    await asUser(db, BOB, async () => {
+      assert.equal((await attach(referralCodeFor(ALICE))).affectedRows, 1);
+    });
+    const p = await profile(BOB);
+    assert.equal(p.referred_by, referralCodeFor(ALICE));
+    assert.ok(p.referred_at instanceof Date);
+  });
+
+  it("is set once: a later link matches nothing, and a direct overwrite is refused for every role", async () => {
+    await asUser(db, BOB, async () => {
+      assert.equal((await attach("someone-else")).affectedRows, 0);
+      await assert.rejects(q("update profiles set referred_by = 'someone-else' where id = $1", [BOB]), /already has a referrer/);
+      await assert.rejects(q("update profiles set referred_by = null where id = $1", [BOB]), /already has a referrer/);
+    });
+    await assert.rejects(q("update profiles set referred_by = 'x' where id = $1", [BOB]), /already has a referrer/, "not even the owner role");
+    assert.equal((await profile(BOB)).referred_by, referralCodeFor(ALICE));
+  });
+
+  it("refuses malformed codes and self-referral", async () => {
+    await asUser(db, CAROL, async () => {
+      await assert.rejects(attach("bad code!"), /profiles_referred_by_format/);
+      await assert.rejects(attach("x".repeat(33)), /profiles_referred_by_format/);
+      await assert.rejects(attach(referralCodeFor(CAROL)), /profiles_referred_by_not_self/);
+      await assert.rejects(attach(referralCodeFor(CAROL).toUpperCase()), /profiles_referred_by_not_self/);
+    });
+    assert.deepEqual(await profile(CAROL), { referred_by: null, referred_at: null });
+  });
+
+  it("users can't set someone else's referrer or write referred_at", async () => {
+    await asUser(db, CAROL, async () => {
+      const r = await q("update profiles set referred_by = 'carols-code' where id = $1", [ALICE]);
+      assert.equal(r.affectedRows, 0, "RLS hides Alice's profile from Carol");
+      await assert.rejects(q("update profiles set referred_at = now() where id = $1", [CAROL]), /permission denied/);
+      await assert.rejects(q("update profiles set email = 'x@example.test' where id = $1", [CAROL]), /permission denied/);
+      assert.deepEqual((await q("select id from profiles")).rows.map((r) => r.id), [CAROL], "a referrer can't list who they referred");
+    });
+    assert.equal((await profile(ALICE)).referred_by, null);
+  });
+
+  it("re-running migrations keeps referrers and the set-once rule", async () => {
+    await applyMigrations(db);
+    assert.equal((await profile(BOB)).referred_by, referralCodeFor(ALICE));
+    await asUser(db, BOB, async () => {
+      await assert.rejects(q("update profiles set referred_by = 'again' where id = $1", [BOB]), /already has a referrer/);
+    });
   });
 });

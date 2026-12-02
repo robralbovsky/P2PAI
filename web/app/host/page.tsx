@@ -3,10 +3,11 @@
 // (enroll machines, watch them live, tokens served, earnings) with the same guide built in.
 import type { Metadata } from "next";
 import { FOUNDING_HOST_SLOTS, HOST_CREDIT_BONUS, MIN_CASH_PAYOUT_MICROCENTS, formatUsd } from "@p2pai/shared/pricing";
-import { AutoRefresh, SubmitButton } from "@/components/client";
+import { AutoRefresh, CopyButton, SubmitButton } from "@/components/client";
 import { GridStatusPill } from "@/components/grid-status";
 import { Badge, Card, Empty, Notice, SectionTitle, Stat, fmtInt, td, th, timeAgo } from "@/components/ui";
-import { AGENT_REPO_URL, HOST_CONTACT_URL, ORCHESTRATOR_WS_URL } from "@/lib/env";
+import { AGENT_REPO_URL, HOST_CONTACT_URL, ORCHESTRATOR_WS_URL, SITE_URL } from "@/lib/env";
+import { referralCodeFor, referralLink } from "@/lib/referral";
 import { createClient, currentUser } from "@/lib/supabase/server";
 import { convertEarnings, revokeJoinToken } from "./actions";
 import { FoundingHostBeta, SecurityFaq, SetupGuide } from "./host-info";
@@ -79,7 +80,7 @@ type SearchParams = Promise<{ converted?: string | string[] }>;
 export default async function HostPage({ searchParams }: { searchParams: SearchParams }) {
   // Only the page is public: host data is queried for a signed-in user only, and under RLS.
   const user = await currentUser();
-  return user ? <HostDashboard searchParams={searchParams} /> : <PublicHostPage />;
+  return user ? <HostDashboard userId={user.id} searchParams={searchParams} /> : <PublicHostPage />;
 }
 
 const GLANCE = [
@@ -115,7 +116,7 @@ function PublicHostPage() {
   );
 }
 
-async function HostDashboard({ searchParams }: { searchParams: SearchParams }) {
+async function HostDashboard({ userId, searchParams }: { userId: string; searchParams: SearchParams }) {
   const supabase = await createClient();
   const converted = (await searchParams).converted;
   const [nodesRes, statsRes, tokensRes, earningsRes] = await Promise.all([
@@ -195,6 +196,8 @@ async function HostDashboard({ searchParams }: { searchParams: SearchParams }) {
           </Card>
         )}
       </section>
+
+      <ReferralLink link={referralLink(SITE_URL, referralCodeFor(userId))} />
 
       <SetupGuide
         repoUrl={AGENT_REPO_URL}
@@ -314,5 +317,22 @@ async function HostDashboard({ searchParams }: { searchParams: SearchParams }) {
       <SecurityFaq repoUrl={AGENT_REPO_URL} wsUrl={ORCHESTRATOR_WS_URL} />
       <FoundingHostBeta signedIn contactUrl={HOST_CONTACT_URL} />
     </div>
+  );
+}
+
+/** Signed-in only: the code is the account id. Attribution is recorded now (009_referral_attribution.sql); nothing pays on it yet. */
+function ReferralLink({ link }: { link: string }) {
+  return (
+    <section>
+      <SectionTitle title="Share your referral link" subtitle="Bring other hosts and developers to VRAMGrid." />
+      <Card className="mt-3 flex items-center gap-3 p-3">
+        <code className="min-w-0 flex-1 truncate font-mono text-sm text-zinc-200">{link}</code>
+        <CopyButton text={link} label="Copy link" />
+      </Card>
+      <p className="mt-2 text-xs text-zinc-500">
+        Sign-ups within 30 days of opening your link are recorded as your referrals, starting now. They count toward the creator and host
+        revenue share planned after the beta; nothing is paid on referrals during the beta.
+      </p>
+    </section>
   );
 }

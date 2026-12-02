@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import type { HardwareInfo, ModelInfo } from "@p2pai/shared";
-import { ceilingTps, chipBandwidthGBps } from "../src/nodes/hardware-profiles";
+import { ceilingTps, chipBandwidthGBps, claimedAccelerator, gpuBandwidthGBps, UNKNOWN_CUDA_BANDWIDTH } from "../src/nodes/hardware-profiles";
 import { creditUsage } from "../src/util/tokens";
 import { benchmarkFrame, makeNonce, pickBenchmarkModel, QUARANTINE_MIN_COMPLETION_TOKENS, QUARANTINE_MIN_DECODE_MS, quarantineEligible, throughputSample, Verifier, type ThroughputSample } from "../src/nodes/verifier";
 import type { AttemptResult } from "../src/inference/attempt";
@@ -46,8 +46,107 @@ describe("bandwidth ceiling (anti-spoofing)", () => {
   it("skips the check when it could false-positive", () => {
     assert.equal(ceilingTps(mac("Apple M2"), model(2, true)), null, "MoE");
     assert.equal(ceilingTps(mac("Apple M2"), model(2, null)), null, "unknown architecture");
-    assert.equal(ceilingTps({ ...mac("x"), chip: null, platform: "win32" }, model(2)), null, "non-Apple");
+    assert.equal(ceilingTps({ ...mac("x"), chip: null, platform: "win32" }, model(2)), null, "no Apple chip, no NVIDIA GPU");
     assert.equal(ceilingTps(mac("Apple M2"), { ...model(2), sizeBytes: null }), null, "unknown size");
+  });
+});
+
+describe("bandwidth ceiling: NVIDIA / CUDA", () => {
+  // What host-agent/src/hardware.ts reports on Windows/Linux: no chip, GPU names straight from nvidia-smi.
+  const cuda = (...names: string[]): HardwareInfo => ({
+    platform: "win32",
+    arch: "x64",
+    cpuModel: "AMD Ryzen 7 5800X 8-Core Processor",
+    chip: null,
+    cpuCores: 16,
+    gpuCores: null,
+    totalMemBytes: 32e9,
+    gpus: names.map((name) => ({ name, vramBytes: 12 * 1024 ** 3 })),
+  });
+  const llama32_3b: ModelInfo = { id: "llama3.2:3b", backend: "ollama", sizeBytes: 2_019_393_189, quantization: "Q4_K_M", moe: false };
+
+  it("maps every listed card, Ti and Super variants included", () => {
+    const table: Array<[string, number]> = [
+      ["NVIDIA GeForce RTX 3060", 360],
+      ["NVIDIA GeForce RTX 3060 Ti", 448],
+      ["NVIDIA GeForce RTX 3070", 448],
+      ["NVIDIA GeForce RTX 3070 Ti", 608],
+      ["NVIDIA GeForce RTX 3080", 760],
+      ["NVIDIA GeForce RTX 3080 Ti", 912],
+      ["NVIDIA GeForce RTX 3090", 936],
+      ["NVIDIA GeForce RTX 3090 Ti", 1008],
+      ["NVIDIA GeForce RTX 4060", 272],
+      ["NVIDIA GeForce RTX 4060 Ti", 288],
+      ["NVIDIA GeForce RTX 4070", 504],
+      ["NVIDIA GeForce RTX 4070 SUPER", 504],
+      ["NVIDIA GeForce RTX 4070 Ti", 504],
+      ["NVIDIA GeForce RTX 4070 Ti SUPER", 672],
+      ["NVIDIA GeForce RTX 4080", 717],
+      ["NVIDIA GeForce RTX 4080 SUPER", 736],
+      ["NVIDIA GeForce RTX 4090", 1008],
+      ["NVIDIA GeForce RTX 5070", 672],
+      ["NVIDIA GeForce RTX 5070 Ti", 896],
+      ["NVIDIA GeForce RTX 5080", 960],
+      ["NVIDIA GeForce RTX 5090", 1792],
+      ["NVIDIA RTX A4000", 448],
+      ["NVIDIA RTX A5000", 768],
+      ["NVIDIA RTX A6000", 768],
+      ["GeForce RTX 3060", 360], // older drivers drop the "NVIDIA" prefix
+      ["NVIDIA GeForce RTX 3060 Laptop GPU", 360], // laptop parts are no faster than the desktop card
+    ];
+    for (const [name, bw] of table) assert.equal(gpuBandwidthGBps(cuda(name)), bw, name);
+  });
+
+  it("falls back high for NVIDIA cards it doesn't know", () => {
+    for (const name of ["NVIDIA GeForce RTX 3050", "Tesla T4", "NVIDIA RTX 6000 Ada Generation", "NVIDIA GeForce RTX 6090"]) {
+      assert.equal(gpuBandwidthGBps(cuda(name)), UNKNOWN_CUDA_BANDWIDTH, name);
+    }
+  });
+
+  it("never quarantines an honest card at 100% of its real peak bandwidth (spoofTolerance 1.5)", () => {
+    // Quarantine needs tok/s > 1.5 × table / size, and an honest card can't beat peak / size: so table × 1.5 >= peak.
+    // Datacenter HBM is above UNKNOWN_CUDA_BANDWIDTH × 1.5, hence its own rows; memory variants share a name.
+    const peaks: Array<[string, number]> = [
+      ["NVIDIA A100-SXM4-80GB", 2039],
+      ["NVIDIA H100 80GB HBM3", 3350],
+      ["NVIDIA H100 NVL", 3938],
+      ["NVIDIA H200", 4800],
+      ["NVIDIA GH200 480GB", 4900],
+      ["NVIDIA B200", 8000],
+      ["NVIDIA GeForce RTX 3060 Ti", 608], // GDDR6X edition
+      ["NVIDIA GeForce RTX 3080", 912], // 12 GB edition
+    ];
+    for (const [name, peak] of peaks) assert.ok(gpuBandwidthGBps(cuda(name))! * 1.5 >= peak, name);
+  });
+
+  it("adds up several GPUs, ignores non-NVIDIA ones, and keeps Apple chips on the Apple table", () => {
+    assert.equal(gpuBandwidthGBps(cuda("NVIDIA GeForce RTX 3090", "NVIDIA GeForce RTX 3090")), 1872);
+    assert.equal(gpuBandwidthGBps(cuda("NVIDIA GeForce RTX 3060", "AMD Radeon RX 7900 XTX")), 360);
+    assert.equal(ceilingTps(cuda("AMD Radeon RX 7900 XTX"), model(2)), null, "AMD: no table yet, no check");
+    assert.equal(ceilingTps({ ...mac("Apple M1 Pro"), gpus: [{ name: "Apple M1 Pro", vramBytes: null }] }, model(2)), 100);
+  });
+
+  it("names the claimed GPU in quarantine reasons", () => {
+    assert.equal(claimedAccelerator(cuda("NVIDIA GeForce RTX 3060")), "NVIDIA GeForce RTX 3060");
+    assert.equal(claimedAccelerator(cuda("NVIDIA GeForce RTX 3090", "NVIDIA GeForce RTX 3090")), "NVIDIA GeForce RTX 3090 + NVIDIA GeForce RTX 3090");
+    assert.equal(claimedAccelerator(mac("Apple M2 Pro")), "Apple M2 Pro");
+  });
+
+  it("RTX 3060 + llama3.2:3b: ~80–120 tok/s passes, a spoofed 400+ tok/s quarantines", async () => {
+    // 360 GB/s / 2.02 GB ≈ 178 tok/s ceiling; quarantine above 1.5x that (~267 tok/s).
+    const ceiling = ceilingTps(cuda("NVIDIA GeForce RTX 3060"), llama32_3b)!;
+    assert.ok(ceiling > 175 && ceiling < 180, String(ceiling));
+
+    const honest = harness(cuda("NVIDIA GeForce RTX 3060"), llama32_3b);
+    for (const tps of [80, 100, 120]) {
+      assert.equal(await honest.verifier.checkThroughput(honest.node, "llama3.2:3b", { tps, completionTokens: 200, decodeMs: (200 / tps) * 1000 }), true);
+    }
+    assert.deepEqual(honest.quarantined, []);
+
+    const spoofed = harness(cuda("NVIDIA GeForce RTX 3060"), llama32_3b);
+    assert.equal(await spoofed.verifier.checkThroughput(spoofed.node, "llama3.2:3b", { tps: 420, completionTokens: 256, decodeMs: (256 / 420) * 1000 }), false);
+    assert.equal(spoofed.quarantined.length, 1);
+    assert.match(spoofed.quarantined[0]!, /exceeds physical ceiling 178\.\d tok\/s for claimed NVIDIA GeForce RTX 3060$/);
   });
 });
 
