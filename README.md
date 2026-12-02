@@ -75,7 +75,7 @@ INFO  node verified {"nodeId":"node_…","model":"llama3.2:3b","tps":"…"}
 ```
 
 The first benchmark includes loading the model, so it can take up to a minute. Requests sent
-before verification finishes wait up to 30 s for the node.
+before the first verification finishes get `404 model_not_found`: only verified nodes are listed and routed to.
 
 ### 5. Send a live streaming request (terminal 3)
 
@@ -464,7 +464,7 @@ file in `supabase/migrations/` exactly as written, so you don't need a Supabase 
 |---|---|
 | API | `/v1/models` and `/v1/chat/completions` (stream and non-stream), with OpenAI tool calling (`tools`, `tool_choice`, `parallel_tool_calls`) on hosts that offer it. OpenAI error envelope. `stream_options.include_usage`. Usage is also attached to the final chunk. SSE keepalives during cold model loads; whitespace keepalive for non-streaming requests past 60 s. `Retry-After` on every 429 and 503. `/v1/*` open to every browser origin. Failed requests are free. |
 | Auth | Supabase email/password accounts. Buyer API keys and host join tokens belong to a user and are stored as SHA-256 hashes. Hosts enroll once with a join token, then authenticate with their node ID and secret. |
-| Routing | Picks the node with the fewest active jobs, then the highest measured tok/s. Waits for capacity up to `P2P_QUEUE_TIMEOUT_MS`. |
+| Routing | Picks the node with the fewest active jobs, then the highest measured tok/s. Waits for capacity up to `P2P_QUEUE_TIMEOUT_MS` (default 15 s); a request that loses a freed slot to another one keeps waiting. |
 | Failover | First-token and stall timeouts. If a node disconnects or errors, the request moves to another node and continues from the text already delivered (up to 3 attempts). If the client disconnects, the job is cancelled on the node. |
 | Health | WebSocket pings, 10 s heartbeats, 35 s dead-node detection. Repeated failures put a node in cooldown, which ends automatically. Agents reconnect with backoff and jitter. On boot, the orchestrator cleans up state left by the previous run. Graceful SIGTERM drain. `/health` checks the DB. |
 | Verification | Nonce-echo benchmark. tok/s is measured by the orchestrator, not reported by the host. Bandwidth-ceiling spoof detection, which quarantines the node. Re-verification every 6 h and whenever the node's model list changes. |
@@ -483,9 +483,11 @@ These are tracked in the CLAUDE.md roadmap.
 
 - **Dashboard shows "Orchestrator unreachable"** on Vercel: `NEXT_PUBLIC_ORCHESTRATOR_URL` must be the public `https://` tunnel URL
   (not localhost), and you have to redeploy after changing it.
-- **`503 no_capacity`**: the node isn't verified yet, is busy, or is paused (user active or on battery).
+- **`503 no_capacity`**: every node with the model stayed busy, paused (user active or on battery) or in cooldown for
+  the whole wait (`P2P_QUEUE_TIMEOUT_MS`, default 15 s).
   Check `GET /admin/nodes` and look at `live.availability.reason`.
-- **`404 model_not_found`**: the model ID must match exactly what `GET /v1/models` lists.
+- **`404 model_not_found`**: the model ID must match exactly what `GET /v1/models` lists. A node that hasn't passed
+  verification yet isn't listed.
 - **Agent logs `backend unreachable`**: start Ollama or `mlx_lm.server`. The agent picks it up within 60 s, without a restart.
 - **`invalid node credentials`** after wiping the DB: delete `~/.p2pai/identity.json`, or keep the join
   token configured so the agent re-enrolls automatically.

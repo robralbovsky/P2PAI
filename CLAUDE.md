@@ -237,7 +237,9 @@ Read it before changing anything; update it when a decision changes.
    suffix restricts routing to vetted nodes. Model no verified host serves → 404; balance ≤ 0 → 402 `insufficient_quota`.
 2. Router picks a node: online, authenticated, verified, idle, not in cooldown/quarantine, has the
    model (and offers tools for it, if the request has tools or tool turns), has a free slot → least active jobs, then highest
-   measured tok/s. If all are busy, waits up to `P2P_QUEUE_TIMEOUT_MS`.
+   measured tok/s. If all are busy, waits up to `P2P_QUEUE_TIMEOUT_MS` (batch work doesn't wait), then 503 `no_capacity`.
+   A free slot wakes every queued request and is not reserved: the dispatcher re-checks it (`Registry.canTake`) with no `await`
+   before the job starts, and a request that lost it waits again for the rest of its time, with the host still eligible.
 3. `infer` frame goes to the node; `chunk` frames (text, tool-call deltas) stream back and are forwarded as SSE.
 4. First-token timeout (cold model load) and inter-token stall timeout guard every attempt.
 5. On disconnect/error/stall: cancel, exclude that node, retry on another with continuation
@@ -298,7 +300,7 @@ from `.env` are seeded as secrets of the user `local-dev`.
   host error text never reaches buyers, tool calls streamed and not, tool routing, no failover mid tool call). Mock triggers
   (`--mock-stall-trigger`, `--mock-error-trigger`, `--mock-reject-trigger`) simulate bad hosts, `--mock-tool-trigger` makes the mock
   call the offered tools and `--mock-model` changes its model id; `test/openai-api.test.ts` and `test/tools.test.ts` cover the HTTP
-  layer with a stub dispatcher.
+  layer with a stub dispatcher; `test/queue.test.ts` covers waiting for a busy host (real dispatcher and registry, fake socket).
 - `doctor` must stay read-only: no `hello` frame, no identity writes, only `127.0.0.1` port probes. Its output is ASCII with
   each command on its own line (pastes into bash, zsh, PowerShell 5.1, cmd); keep `/host` step 3 and its FAQ entry in sync.
 - Run `npm run typecheck && npm test` before considering a change done.
@@ -325,7 +327,7 @@ from `.env` are seeded as secrets of the user `local-dev`.
 | `P2P_MAX_ATTEMPTS` | `3` | Attempts per request (failover) |
 | `P2P_FIRST_TOKEN_TIMEOUT_MS` | `120000` | Allows cold model load |
 | `P2P_STALL_TIMEOUT_MS` | `30000` | Max gap between tokens |
-| `P2P_QUEUE_TIMEOUT_MS` | `30000` | Wait for a free node before 503 |
+| `P2P_QUEUE_TIMEOUT_MS` | `15000` | Wait for a free node (per attempt) before 503; default in `shared/src/limits.ts`, quoted on `/docs` |
 | `P2P_TOOL_CALL_TIMEOUT_MS` | `180000` | Requests offering tools: first-token and stall timeouts are at least this (Ollama sends a tool call only once complete) |
 | `P2P_NONSTREAM_KEEPALIVE_MS` | `60000` | Non-streaming request still running after this: send 200 + a newline every 15 s (beats Cloudflare's 100 s first-byte limit) |
 | `P2P_REBENCH_INTERVAL_MS` | `21600000` | Re-verify every 6 h |

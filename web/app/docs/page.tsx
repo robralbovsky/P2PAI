@@ -8,6 +8,7 @@ import {
   DEFAULT_BATCH_MAX_STORAGE_BYTES,
   DEFAULT_BATCH_RETENTION_MS,
   DEFAULT_MAX_CONCURRENT_PER_USER,
+  DEFAULT_QUEUE_TIMEOUT_MS,
   DEFAULT_RATE_LIMIT_RPM,
   DEFAULT_TOOL_CALL_TIMEOUT_MS,
   MAX_TOOLS,
@@ -277,7 +278,7 @@ export default async function DocsPage() {
           rows={[
             ["Requests per key", `${DEFAULT_RATE_LIMIT_RPM} per minute, across chat completions, file uploads and batch creation`, "429 rate_limit_exceeded with Retry-After"],
             ["Requests running at once", `${DEFAULT_MAX_CONCURRENT_PER_USER} per account (batch work doesn't count)`, "429 rate_limit_exceeded with Retry-After"],
-            ["Waiting for a free host", "Up to 30 seconds", "503 no_capacity with Retry-After"],
+            ["Waiting for a free host", `Up to ${DEFAULT_QUEUE_TIMEOUT_MS / 1000} seconds`, "503 no_capacity with Retry-After"],
             ["Spend limit per key", "Optional, set on the API dashboard", "402 key_spend_limit_reached"],
             ["Request body", "4 MB", "413"],
             ["Batch input file", `${DEFAULT_BATCH_MAX_FILE_BYTES / MB} MB and ${DEFAULT_BATCH_MAX_REQUESTS.toLocaleString("en-US")} requests`, "413 or 400 invalid_batch_input"],

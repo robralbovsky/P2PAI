@@ -31,6 +31,8 @@ const fits = (s: NodeSession, model: string, f: RouteFilter) =>
   (!f.trustedOnly || s.trusted) && (!f.idleOnly || s.activeJobs === 0) && (!f.tools || s.servesTools(model));
 
 const HELLO_TIMEOUT_MS = 10_000;
+/** Backup check for queued requests: a cancelled job's freed slot and an expired cooldown emit no "change". */
+const QUEUE_POLL_MS = 250;
 const TOUCH_DB_EVERY_MS = 60_000;
 
 export class Registry extends EventEmitter {
@@ -88,10 +90,15 @@ export class Registry extends EventEmitter {
     return this.online().some((s) => this.listable(s) && !!s.model(model) && (!filter.trustedOnly || s.trusted) && (!filter.tools || s.servesTools(model)));
   }
 
+  /** Can this node start a job for `model` on this route right now? */
+  canTake(s: NodeSession, model: string, filter: RouteFilter = {}, now = Date.now()): boolean {
+    return fits(s, model, filter) && s.isRoutable(model, this.cfg.requireVerified, now);
+  }
+
   /** Best routable node: fewest active jobs, then fastest measured tok/s, random tiebreak. */
   pick(model: string, exclude: Set<string>, filter: RouteFilter = {}): NodeSession | null {
     const now = Date.now();
-    const candidates = this.online().filter((s) => !exclude.has(s.id) && fits(s, model, filter) && s.isRoutable(model, this.cfg.requireVerified, now));
+    const candidates = this.online().filter((s) => !exclude.has(s.id) && this.canTake(s, model, filter, now));
     if (!candidates.length) return null;
     candidates.sort(
       (a, b) =>
@@ -102,7 +109,10 @@ export class Registry extends EventEmitter {
     return candidates[0] ?? null;
   }
 
-  /** Wait (event-driven, with a slow safety poll) until a node can take the job. */
+  /**
+   * Wait (event-driven, with a safety poll) until a node can take the job. The slot is not reserved: every queued
+   * request wakes for the same free slot, so the caller must check canTake() again right before starting its job.
+   */
   async waitForNode(model: string, exclude: Set<string>, timeoutMs: number, signal: AbortSignal, filter: RouteFilter = {}): Promise<NodeSession | null> {
     const immediate = this.pick(model, exclude, filter);
     if (immediate || timeoutMs <= 0) return immediate;
@@ -124,7 +134,7 @@ export class Registry extends EventEmitter {
       };
       const onAbort = () => finish(null);
       const timer = setTimeout(() => finish(null), timeoutMs);
-      const poll = setInterval(check, 1_000); // cooldown expiry etc. emit no event
+      const poll = setInterval(check, QUEUE_POLL_MS);
       this.on("change", check);
       signal.addEventListener("abort", onAbort, { once: true });
     });

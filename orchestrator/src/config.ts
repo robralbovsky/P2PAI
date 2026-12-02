@@ -8,6 +8,7 @@ import {
   DEFAULT_BATCH_MAX_STORAGE_BYTES,
   DEFAULT_BATCH_RETENTION_MS,
   DEFAULT_MAX_CONCURRENT_PER_USER,
+  DEFAULT_QUEUE_TIMEOUT_MS,
   DEFAULT_RATE_LIMIT_RPM,
   DEFAULT_TOOL_CALL_TIMEOUT_MS,
 } from "@p2pai/shared/limits";
@@ -85,7 +86,8 @@ export const config = {
   maxAttempts: num("P2P_MAX_ATTEMPTS", 3),
   firstTokenTimeoutMs: num("P2P_FIRST_TOKEN_TIMEOUT_MS", 120_000),
   stallTimeoutMs: num("P2P_STALL_TIMEOUT_MS", 30_000),
-  queueTimeoutMs: num("P2P_QUEUE_TIMEOUT_MS", 30_000),
+  /** How long a request waits for a free host (per attempt) before 503. */
+  queueTimeoutMs: num("P2P_QUEUE_TIMEOUT_MS", DEFAULT_QUEUE_TIMEOUT_MS),
   /**
    * Requests that offer tools: first-token and stall timeouts are raised to at least this. Ollama sends a tool call
    * only when it is complete, so a host writing a long call (a whole file as an argument) streams nothing meanwhile.

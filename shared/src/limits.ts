@@ -5,6 +5,8 @@
 export const DEFAULT_RATE_LIMIT_RPM = 120;
 /** Interactive requests one account may have running at once. Batch API work does not count. */
 export const DEFAULT_MAX_CONCURRENT_PER_USER = 8;
+/** How long an interactive request waits for a free host before 503 no_capacity. Batch API work never waits in line. */
+export const DEFAULT_QUEUE_TIMEOUT_MS = 15_000;
 /** Batch API: largest input file, most requests in one file, and bytes of files one account may keep stored. */
 export const DEFAULT_BATCH_MAX_FILE_BYTES = 5 * 1024 * 1024;
 export const DEFAULT_BATCH_MAX_REQUESTS = 10_000;

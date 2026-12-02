@@ -269,7 +269,15 @@ export class Dispatcher {
     while (attempts < this.cfg.maxAttempts) {
       if (signal.aborted) return result("client_closed", null, null);
       // Batch work never waits in line behind interactive traffic: the batch runner retries it later.
-      const node = await this.registry.waitForNode(req.model, exclude, req.batch ? 0 : this.cfg.queueTimeoutMs, signal, filter);
+      const queueUntil = Date.now() + (req.batch ? 0 : this.cfg.queueTimeoutMs);
+      let node: NodeSession | null;
+      do {
+        node = await this.registry.waitForNode(req.model, exclude, Math.max(0, queueUntil - Date.now()), signal, filter);
+        // One freed slot wakes every queued request, and the first to resume takes it. The others wait again for what
+        // is left of their time, with the host still eligible: sending them anyway would only earn a "busy" and
+        // exclude a healthy host. Keep this check inline, with no `await` before runAttempt() starts the job: even
+        // returning the node from an async helper would let another request in between.
+      } while (node && !signal.aborted && !this.registry.canTake(node, req.model, filter));
       if (signal.aborted) return result("client_closed", null, null);
       if (!node) {
         const msg = attempts === 0 ? `No host is currently available for '${req.model}'. Retry shortly.` : `All hosts failed (${lastFailure}). Retry shortly.`;
