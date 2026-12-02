@@ -141,7 +141,8 @@ Read it before changing anything; update it when a decision changes.
     `spent_microcents` in the same statement. Reservations are in memory (one orchestrator process).
 
 16. **Revenue levers live in `shared/src/pricing.ts`, priced in one place (`modelPrice` → `routePrice` → `priceAttempt`).**
-    - Per-model prices: `P2P_MODEL_PRICES` (USD per 1M, parsed in `config.ts`) overrides the size tier for that model id.
+    - Per-model prices: `P2P_MODEL_PRICES` (USD per 1M, parsed in `config.ts`) wins, then the built-in `MODEL_PRICES`
+      (`qwen3.5:9b` $0.04/$0.12, `gemma4:12b` $0.05/$0.15), then the size tier for that model id.
       `/v1/models` shows each model's price in OpenRouter's `pricing` format (USD per token strings, the most any host charges).
       The web never recomputes a model's price: public `/pricing` (rate card from `PRICE_TIERS`) and the `/buyer` model list parse
       those strings back to µ¢ (`web/lib/model-rates.ts`, `usdPerTokenStringToMicrocents`, `tierForPrice`; a price matching no tier
