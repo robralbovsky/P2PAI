@@ -12,7 +12,7 @@ import {
   type AgentFrame,
   parseFrame,
 } from "@p2pai/shared";
-import { OLLAMA_CLOUD_HINT, OllamaBackend } from "./backends/ollama";
+import { OLLAMA_CLOUD_HINT, OllamaBackend, isCloudModelName } from "./backends/ollama";
 import { BackendError, type Backend, type ToolPolicy, applyToolPolicy } from "./backends/types";
 import { checkAvailability, type IdlePolicy } from "./idle";
 import { loadIdentity, saveIdentity } from "./identity";
@@ -116,7 +116,8 @@ export class HostAgent {
 
   private async refreshModels() {
     try {
-      let models = await this.opts.backend.listModels();
+      // Never advertise a cloud proxy as local capacity, whatever the backend (Ollama already drops them).
+      let models = (await this.opts.backend.listModels()).filter((m) => !isCloudModelName(m.id));
       if (this.opts.modelFilter) models = models.filter((m) => this.opts.modelFilter!.includes(m.id));
       models = applyToolPolicy(models, this.opts.toolPolicy ?? "auto");
       if (this.backendHealthy === false) log.info("backend is back", { backend: this.opts.backend.kind });

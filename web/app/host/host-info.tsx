@@ -157,7 +157,7 @@ export function SetupGuide({ repoUrl, wsUrl, tokenSlot }: { repoUrl: string; wsU
               )}
               <p className="text-xs text-zinc-500">
                 Add <C>--require-idle 5</C> to serve only after 5 minutes without keyboard/mouse input, <C>--models a,b</C> to limit which
-                models you sell (Ollama <C>:cloud</C> tags run on ollama.com, not your machine, so they are ignored unless listed here), <C>--name</C> to replace the hostname shown to the network. Stop with Ctrl+C. To stay online after closing
+                models you sell (Ollama <C>:cloud</C> tags run on ollama.com, not your machine, so they are never served and the agent refuses to start if you list one here), <C>--name</C> to replace the hostname shown to the network. Stop with Ctrl+C. To stay online after closing
                 the terminal, see <a href="#background" className="text-zinc-300 underline decoration-zinc-700 hover:text-zinc-100">Keep it running in the background</a> below.
               </p>
             </Step>

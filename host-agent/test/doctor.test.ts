@@ -399,7 +399,6 @@ describe("doctor: Ollama :cloud proxies", () => {
       assert.deepEqual(models, []);
       assert.match(result.summary, /only has :cloud models.*ollama\.com/);
       assert.match(fixText(result), /run remotely on ollama\.com/);
-      assert.match(fixText(result), /--models/);
       assert.ok(result.fixes.some((f) => f.run === "ollama pull llama3.2:3b"));
       assert.deepEqual(result.data?.hiddenCloud, ["gpt-oss:120b-cloud", "glm-4.6:cloud"]);
       assert.match(result.details.join("\n"), /gpt-oss:120b-cloud .*cloud proxy/);
@@ -408,17 +407,19 @@ describe("doctor: Ollama :cloud proxies", () => {
     }
   });
 
-  it("serves local models only by default, and a cloud tag named in --models", async () => {
+  it("serves local models only, and fails a :cloud tag named in --models", async () => {
     const srv = await tagsServer([...cloud, { name: "llama3.2:3b", size: 2_019_393_189 }]);
     try {
       const def = await checkBackend({ backend: new OllamaBackend(srv.url), modelFilter: null });
       assert.equal(def.result.status, "pass", def.result.summary);
       assert.deepEqual(def.models.map((m) => m.id), ["llama3.2:3b"]);
 
-      const filter = ["glm-4.6:cloud"];
-      const opted = await checkBackend({ backend: new OllamaBackend(srv.url, filter), modelFilter: filter });
-      assert.equal(opted.result.status, "pass", opted.result.summary);
-      assert.deepEqual(opted.models.map((m) => m.id), ["glm-4.6:cloud"]);
+      const opted = await checkBackend({ backend: new OllamaBackend(srv.url), modelFilter: ["llama3.2:3b", "GLM-4.6:Cloud"] });
+      assert.equal(opted.result.status, "fail");
+      assert.deepEqual(opted.models, [], "nothing is benchmarked");
+      assert.match(opted.result.summary, /--models lists :cloud .*GLM-4.6:Cloud.*VRAMGrid only hosts local GPU models/);
+      assert.match(fixText(opted.result), /Remove them from --models/);
+      assert.deepEqual(opted.result.data?.rejectedCloud, ["GLM-4.6:Cloud"]);
     } finally {
       await close(srv.server);
     }
@@ -426,7 +427,7 @@ describe("doctor: Ollama :cloud proxies", () => {
 
   it("benchmarks the smallest model with real weights", () => {
     assert.equal(pickBenchmarkModel([model("big", 9e9), model("proxy", 0), model("small", 2e9), model("unknown")])!.id, "small");
-    // Only size-less models (e.g. an explicitly listed :cloud tag): still pick one rather than skip.
+    // Only size-less models (an openai-compat server that reports no sizes): still pick one rather than skip.
     assert.equal(pickBenchmarkModel([model("proxy", 0)])!.id, "proxy");
     assert.equal(pickBenchmarkModel([]), undefined);
   });
