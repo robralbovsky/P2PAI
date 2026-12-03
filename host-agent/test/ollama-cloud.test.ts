@@ -20,6 +20,19 @@ describe("ollama: :cloud proxy detection", () => {
     assert.equal(isOllamaCloudModel({ name: "cloudy:7b", size: 4e9, remote_host: "", remote_model: null }), false);
   });
 
+  it("drops :cloud tags in any case and keeps local :latest / :9b / :12b tags", () => {
+    const tags = [
+      { name: "glm-5.4:cloud", size: 10 },
+      { name: "GLM-5.4:Cloud", size: 10 },
+      { name: "llama3.2:latest", size: 2e9 },
+      { name: "qwen3.5:9b", size: 6e9 },
+      { name: "gemma4:12b", size: 8e9 },
+    ];
+    const { local, hiddenCloud } = selectOllamaModels(tags, null);
+    assert.deepEqual(hiddenCloud, ["glm-5.4:cloud", "GLM-5.4:Cloud"]);
+    assert.deepEqual(local.map((m) => m.name), ["llama3.2:latest", "qwen3.5:9b", "gemma4:12b"]);
+  });
+
   it("keeps cloud tags only when the --models allowlist names them", () => {
     const tags = [
       { name: "llama3.2:3b", size: 2e9 },
