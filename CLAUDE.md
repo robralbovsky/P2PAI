@@ -234,7 +234,10 @@ Read it before changing anything; update it when a decision changes.
 
 ### Request lifecycle
 1. Buyer sends `POST /v1/chat/completions` with `Authorization: Bearer <api key>` (stored as SHA-256). A `:trusted`
-   suffix restricts routing to vetted nodes. Model no verified host serves → 404; balance ≤ 0 → 402 `insufficient_quota`.
+   suffix restricts routing to vetted nodes. An untagged model nobody serves resolves to `<model>:latest` if a host on that route
+   serves it (`nodes/model-alias.ts`, in `OpenAiApi.resolveRoute`; exact match wins, tagged names never change); routing, queueing,
+   the `infer` frame, pricing, the `requests` row and the response all use the resolved id. Model no verified host serves → 404;
+   balance ≤ 0 → 402 `insufficient_quota`.
 2. Router picks a node: online, authenticated, verified, idle, not in cooldown/quarantine, has the
    model (and offers tools for it, if the request has tools or tool turns), has a free slot → least active jobs, then highest
    measured tok/s. If all are busy, waits up to `P2P_QUEUE_TIMEOUT_MS` (batch work doesn't wait), then 503 `no_capacity`.

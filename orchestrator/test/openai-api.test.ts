@@ -51,7 +51,12 @@ function failed(error: DispatchError): CompletionResult {
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 const cfg = { ...config, rateLimitRpm: 0, nonStreamKeepaliveMs: 150 };
-const openai = new OpenAiApi(store, {} as Registry, dispatcher, cfg);
+/** Model ids the stub registry says some host serves (for the `:latest` alias); `trusted:` prefix = a vetted host. */
+const served = new Set<string>();
+const registry = {
+  hasModel: (m: string, f: { trustedOnly?: boolean } = {}) => served.has(f.trustedOnly ? `trusted:${m}` : m),
+} as unknown as Registry;
+const openai = new OpenAiApi(store, registry, dispatcher, cfg);
 const server = createHttpServer({
   registry: {} as Registry,
   openai,
@@ -195,7 +200,7 @@ describe("Retry-After", () => {
   });
 
   it("is sent with the per-key rate limit 429, readable by browsers", async () => {
-    const limited = new OpenAiApi(store, {} as Registry, dispatcher, { ...cfg, rateLimitRpm: 1 });
+    const limited = new OpenAiApi(store, registry, dispatcher, { ...cfg, rateLimitRpm: 1 });
     limited.checkRate("k");
     assert.throws(
       () => limited.checkRate("k"),
@@ -256,5 +261,56 @@ describe("request validation", () => {
     const res = await chat({ logprobs: true });
     assert.equal(res.status, 400);
     assert.deepEqual(((await res.json()) as any).error, { message: "logprobs is not supported yet", type: "invalid_request_error", param: "logprobs", code: "unsupported_feature" });
+  });
+});
+
+describe("tagless model names resolve to :latest", () => {
+  /** Send a request for `model`; returns the model the dispatcher was given and the one the buyer was shown. */
+  async function routed(model: string, stream = false) {
+    let dispatched = "";
+    run = async (req, sink) => {
+      dispatched = req.model;
+      sink.onAssigned();
+      sink.onDelta("ok");
+      return completed("ok");
+    };
+    const res = await chat({ model, stream });
+    assert.equal(res.status, 200);
+    const text = await res.text();
+    const shown = stream ? (JSON.parse(sseEvents(text)[0]!) as { model: string }).model : (JSON.parse(text) as { model: string }).model;
+    return { dispatched, shown };
+  }
+
+  it("routes, bills and answers flint-1.1 as flint-1.1:latest when only the tagged model is served", async () => {
+    served.clear();
+    served.add("flint-1.1:latest");
+    assert.deepEqual(await routed("flint-1.1"), { dispatched: "flint-1.1:latest", shown: "flint-1.1:latest" });
+    assert.deepEqual(await routed("flint-1.1", true), { dispatched: "flint-1.1:latest", shown: "flint-1.1:latest" });
+  });
+
+  it("keeps an exact match, an explicit tag, and an unknown name as sent", async () => {
+    served.clear();
+    served.add("foo").add("foo:latest").add("qwen3.5:latest");
+    assert.deepEqual(await routed("foo"), { dispatched: "foo", shown: "foo" });
+    assert.deepEqual(await routed("qwen3.5:4b"), { dispatched: "qwen3.5:4b", shown: "qwen3.5:4b" });
+    assert.deepEqual(await routed("nobody-serves-this"), { dispatched: "nobody-serves-this", shown: "nobody-serves-this" });
+  });
+
+  it("resolves on the :trusted route against vetted hosts only", async () => {
+    served.clear();
+    served.add("flint-1.1:latest").add("trusted:flint-1.1:latest");
+    let trusted: boolean | undefined;
+    run = async (req, sink) => {
+      trusted = req.trusted;
+      sink.onAssigned();
+      return completed("ok");
+    };
+    const res = await chat({ model: "flint-1.1:trusted" });
+    assert.equal(((await res.json()) as { model: string }).model, "flint-1.1:latest:trusted");
+    assert.equal(trusted, true);
+
+    served.delete("trusted:flint-1.1:latest");
+    assert.deepEqual(await routed("flint-1.1:trusted"), { dispatched: "flint-1.1", shown: "flint-1.1:trusted" }, "no vetted host: left as sent (404 from the dispatcher)");
+    served.clear();
   });
 });

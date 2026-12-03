@@ -200,7 +200,7 @@ export default async function DocsPage() {
         <Table
           head={["Parameter", "Support"]}
           rows={[
-            [<Code key="1">model</Code>, <>Any id from <Code>/v1/models</Code>. Add <Code>{TRUSTED_SUFFIX}</Code> to run only on vetted hosts, at {TRUSTED_PRICE_MULTIPLIER}x the price.</>],
+            [<Code key="1">model</Code>, <>Any id from <Code>/v1/models</Code>. A name without a tag also matches its <Code>:latest</Code> model (<Code>flint-1.1</Code> runs <Code>flint-1.1:latest</Code>, and the response names it). Add <Code>{TRUSTED_SUFFIX}</Code> to run only on vetted hosts, at {TRUSTED_PRICE_MULTIPLIER}x the price.</>],
             [
               <Code key="2">messages</Code>,
               <>

@@ -22,6 +22,7 @@ import type { ApiKeyRecord, Store } from "../db/store";
 import type { CompletionRequest, CompletionResult, Dispatcher } from "../inference/dispatcher";
 import { toOpenAiToolCall } from "../inference/tool-calls";
 import { log } from "../log";
+import { resolveModelAlias } from "../nodes/model-alias";
 import type { Registry } from "../nodes/registry";
 import { hashSecret } from "@p2pai/shared/keys";
 import { RateLimiter } from "../inference/spend-guard";
@@ -304,14 +305,14 @@ export class OpenAiApi {
       return { kind: "done", statusCode: err.status, requestId: "", body: errorBody(err.message, err.type, err.code, err.extra.param ?? null) };
     }
     const { body } = prepared;
-    const route = parseModelRoute(body.model);
+    const route = this.resolveRoute(body.model);
     // Checked before a request row exists, so waiting for capacity leaves no trace and costs nothing.
     const tools = needsToolSupport(prepared.messages, prepared.tools);
     if (!this.registry.pick(route.model, new Set(), { trustedOnly: route.trusted, idleOnly: true, tools })) return { kind: "retry_later" };
 
     const id = `chatcmpl-${newId("x").slice(2)}`;
     const created = Math.floor(Date.now() / 1000);
-    await this.store.createRequest({ id, apiKeyId: key.id, userId: key.userId, model: body.model, stream: false });
+    await this.store.createRequest({ id, apiKeyId: key.id, userId: key.userId, model: route.id, stream: false });
     const result = await this.dispatcher.run(
       {
         requestId: id,
@@ -333,7 +334,7 @@ export class OpenAiApi {
       total_tokens: result.usage.promptTokens + result.usage.completionTokens,
     };
     await this.persist(id, result);
-    log.info("batch request finished", { requestId: id, model: body.model, status: result.status, costMicrocents: result.costMicrocents });
+    log.info("batch request finished", { requestId: id, model: route.id, status: result.status, costMicrocents: result.costMicrocents });
     // Shutdown aborts in-flight lines; they run again after the restart instead of being reported as failed.
     if (result.status === "client_closed") return { kind: "retry_later" };
     // The idle host we saw was taken (or left) before dispatch: nothing ran and nothing was charged.
@@ -350,12 +351,23 @@ export class OpenAiApi {
         id,
         object: "chat.completion",
         created,
-        model: body.model,
+        model: route.id,
         system_fingerprint: null,
         choices: [{ index: 0, message: assistantMessage(result), logprobs: null, finish_reason: result.finishReason }],
         usage,
       },
     };
+  }
+
+  /**
+   * `parseModelRoute` plus the `:latest` alias (`nodes/model-alias.ts`), checked against the hosts that could serve
+   * this route. `id` is what the buyer sees and the requests row stores: the canonical model with its route suffix.
+   */
+  private resolveRoute(requested: string): { model: string; trusted: boolean; id: string } {
+    const route = parseModelRoute(requested);
+    const model = resolveModelAlias(route.model, (m) => this.registry.hasModel(m, { trustedOnly: route.trusted }));
+    if (model === route.model) return { ...route, id: requested };
+    return { ...route, model, id: route.trusted ? `${model}${TRUSTED_SUFFIX}` : model };
   }
 
   /**
@@ -390,8 +402,8 @@ export class OpenAiApi {
     const includeUsage = body.stream_options?.include_usage === true;
     const id = `chatcmpl-${newId("x").slice(2)}`;
     const created = Math.floor(Date.now() / 1000);
-    const model = body.model;
-    const route = parseModelRoute(model);
+    const route = this.resolveRoute(body.model);
+    const model = route.id;
 
     const abort = new AbortController();
     res.on("close", () => {

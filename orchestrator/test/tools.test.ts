@@ -179,7 +179,7 @@ describe("tool calls over HTTP (stub dispatcher)", () => {
     sink.onToolCall({ index: 0, function: { arguments: call.arguments } });
     return { status: "completed", text: "Checking.", toolCalls: [call], finishReason: "tool_calls", usage: { promptTokens: 9, completionTokens: 7 }, costMicrocents: 1, attempts: 1, nodes: ["n"], error: null };
   };
-  const openai = new OpenAiApi(store, {} as Registry, { run } as unknown as Dispatcher, { ...config, rateLimitRpm: 0 });
+  const openai = new OpenAiApi(store, { hasModel: () => true } as unknown as Registry, { run } as unknown as Dispatcher, { ...config, rateLimitRpm: 0 });
   const server = createHttpServer({
     registry: {} as Registry,
     openai,
