@@ -82,6 +82,15 @@ const TOOL_PARAMETERS = {
   parallel_tool_calls: { type: "boolean" },
 } as const;
 
+/**
+ * Media inputs we decline. Hosts get text only (`parseChatBody` refuses other content parts with a 400), but OpenRouter
+ * routes media to any endpoint that doesn't declare `sources` for that modality, even one listing only text input. An
+ * entry with empty sources sends those requests to other providers (the guide's recipe for text-only endpoints). It is
+ * harmless for a model that takes no media. Audio can't be declined this way: OpenRouter ignores `sources` on audio.
+ */
+const DECLINED_MEDIA = ["image", "file", "video"] as const;
+const declinedMedia = () => DECLINED_MEDIA.map((type) => ({ type, supported_inputs: { sources: { type: "enum", values: [] as string[] } } }));
+
 type ListedModel = ReturnType<Registry["listModels"]>[number];
 
 /**
@@ -108,6 +117,7 @@ export function openRouterModelDocs(models: readonly ListedModel[], opts: { mode
           ...(extra.contextLength ? { supported_inputs: { max_context_length: { value: extra.contextLength, unit: "token" } } } : {}),
           pricing: [{ type: "prompt", unit: "token", cost_usd: usdPerTokenString(price.promptMicrocentsPerToken) }],
         },
+        ...declinedMedia(),
       ],
       output_modalities: [
         {

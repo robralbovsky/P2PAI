@@ -248,7 +248,10 @@ Read it before changing anything; update it when a decision changes.
       volume stays private. `GET /admin/metrics` has the full snapshot with counts.
     - `GET /network/openrouter/models` is OpenRouter's provider feed (`schema_version` 2.4, `{ data: [...] }`). Its root rejects
       unknown keys, so it is a separate route, never `/v1/models`. Same price as `/v1/models`; `quantization` only when every host's
-      label maps to the same OpenRouter value; tool parameters while a host serves tools. `P2P_OPENROUTER_MODELS` picks the
+      label maps to the same OpenRouter value; tool parameters while a host serves tools (OpenRouter enables tools only after its
+      own capability tests). Image, file and video inputs are declared with empty `sources`, because OpenRouter routes media to any
+      endpoint that doesn't decline it, even one listing only text input (we refuse media with a 400). `sources` is not allowed on
+      the text input, and OpenRouter ignores it on audio. `P2P_OPENROUTER_MODELS` picks the
       models offered and adds slug, Hugging Face id, name, context and output limits. Standard route only.
 
 ### Request lifecycle

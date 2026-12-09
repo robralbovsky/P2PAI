@@ -224,6 +224,8 @@ const spendLimitOf = (key: Pick<ApiKeyRecord, "spendLimitMicrocents" | "spentMic
 
 export class OpenAiApi {
   private readonly limiter: RateLimiter;
+  /** SSE comment / JSON whitespace interval (tests shorten it). */
+  keepaliveMs = KEEPALIVE_MS;
 
   constructor(
     private readonly store: Store,
@@ -441,7 +443,7 @@ export class OpenAiApi {
         if (res.headersSent || res.destroyed) return;
         res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no" });
         res.write("\n");
-        keepalive = setInterval(() => res.write("\n"), KEEPALIVE_MS);
+        keepalive = setInterval(() => res.write("\n"), this.keepaliveMs);
       }, this.cfg.nonStreamKeepaliveMs);
     }
     const chunk = (delta: Record<string, unknown>, finishReason: string | null, extra: Record<string, unknown> = {}) =>
@@ -480,7 +482,7 @@ export class OpenAiApi {
             res.flushHeaders();
             res.write(chunk({ role: "assistant", content: "" }, null));
             // SSE comments keep proxies/OpenRouter from timing out during cold model loads.
-            keepalive = setInterval(() => res.write(": keepalive\n\n"), KEEPALIVE_MS);
+            keepalive = setInterval(() => res.write(": keepalive\n\n"), this.keepaliveMs);
           },
           onDelta: (text) => {
             firstTokenAt ??= Date.now();

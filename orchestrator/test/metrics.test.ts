@@ -234,13 +234,20 @@ describe("openRouterModelDocs", () => {
     assert.equal(doc.schema_version, "2.4");
     assert.equal(doc.quantization, "int4");
     const { price } = routePrice(modelPrice("qwen3.5:9b", 6.6e9, {}), { trusted: false, batch: false });
-    const prompt = doc.input_modalities[0]!.pricing[0]!;
+    const prompt = (doc.input_modalities[0] as { pricing: Array<{ cost_usd: string }> }).pricing[0]!;
     const completion = doc.output_modalities[0]!.pricing[0]!;
     assert.deepEqual(prompt, { type: "prompt", unit: "token", cost_usd: usdPerTokenString(price.promptMicrocentsPerToken) });
     assert.deepEqual(completion, { type: "completion", unit: "token", cost_usd: usdPerTokenString(price.completionMicrocentsPerToken) });
     for (const p of [prompt, completion]) assert.match(p.cost_usd, /^\d+(\.\d+)?$/);
     assert.equal(doc.output_modalities[0]!.streaming, true);
     assert.ok(!("tools" in doc.output_modalities[0]!.supported_parameters), "no tool host, no tools");
+  });
+
+  it("declines image, file and video input with empty sources (the guide's recipe), never on the text input", () => {
+    const { data } = openRouterModelDocs([listed()], { modelPrices: {}, offered: null });
+    const [text, ...media] = data[0]!.input_modalities;
+    assert.deepEqual(Object.keys(text!.supported_inputs ?? {}), [], "text supported_inputs allows only context limits");
+    assert.deepEqual(media, ["image", "file", "video"].map((type) => ({ type, supported_inputs: { sources: { type: "enum", values: [] } } })));
   });
 
   it("lists only the models the operator offered, with the ids they gave", () => {

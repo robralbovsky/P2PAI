@@ -109,6 +109,27 @@ describe("streaming responses always end cleanly", () => {
     }
   });
 
+  it("sends SSE comment keep-alives while a host is silent (cold load, long prefill), then usage on the last chunk", async () => {
+    openai.keepaliveMs = 30;
+    run = async (_req, sink) => {
+      sink.onAssigned();
+      await sleep(120);
+      sink.onDelta("late");
+      return completed("late");
+    };
+    try {
+      const text = await (await chat({ stream: true })).text();
+      const firstContent = text.indexOf('"content":"late"');
+      const keepalive = text.indexOf(": keepalive\n\n");
+      assert.ok(keepalive > 0 && keepalive < firstContent, "keep-alive before the first token");
+      const events = sseEvents(text);
+      assert.equal(events.at(-1), "[DONE]");
+      assert.deepEqual(JSON.parse(events.at(-2)!).usage, { prompt_tokens: 3, completion_tokens: 2, total_tokens: 5 });
+    } finally {
+      openai.keepaliveMs = 15_000;
+    }
+  });
+
   it("ends with an OpenAI error event and [DONE] when the dispatcher fails mid-stream", async () => {
     run = async (_req, sink) => {
       sink.onAssigned();
