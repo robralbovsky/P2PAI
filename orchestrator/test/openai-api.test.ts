@@ -314,3 +314,46 @@ describe("tagless model names resolve to :latest", () => {
     served.clear();
   });
 });
+
+describe("service metrics", () => {
+  type PublicView = { models: Array<{ id: string; windows: Record<string, { uptime: number | null; availability: number | null }> }> };
+  const metricsFor = (id: string) => openai.metrics.snapshot().models.find((m) => m.id === id)?.windows["5m"];
+
+  it("records served models: success with time to first token, and 503s as failures", async () => {
+    served.clear();
+    served.add("metered-1");
+    run = async (_req, sink) => {
+      sink.onAssigned();
+      await sleep(30);
+      sink.onDelta("hi");
+      return completed("hi");
+    };
+    await (await chat({ model: "metered-1" })).text();
+    run = async () => failed({ httpStatus: 503, type: "server_error", code: "no_capacity", message: "none", retryAfterSec: 5 });
+    await (await chat({ model: "metered-1" })).text();
+    const w = metricsFor("metered-1")!;
+    assert.equal(w.succeeded, 1);
+    assert.equal(w.failed, 1);
+    assert.equal(w.uptime, 0.5);
+    assert.ok(w.ttftMs && w.ttftMs.p50 >= 25, `ttft ${JSON.stringify(w.ttftMs)}`);
+    served.clear();
+  });
+
+  it("counts a 404 for a model it measured as a failure, but never starts a series for an unknown model id", async () => {
+    run = async () => failed({ httpStatus: 404, type: "invalid_request_error", code: "model_not_found", message: "gone" });
+    await (await chat({ model: "metered-1" })).text();
+    assert.equal(metricsFor("metered-1")!.failed, 2, "hosts went missing");
+    await (await chat({ model: "typo-model" })).text();
+    assert.equal(openai.metrics.tracks("typo-model"), false);
+  });
+
+  it("serves the public view on GET /network/metrics without request counts", async () => {
+    const res = await fetch(`${base}/network/metrics`);
+    assert.equal(res.status, 200);
+    assert.match(res.headers.get("cache-control") ?? "", /max-age=15/);
+    const body = (await res.json()) as PublicView;
+    const m = body.models.find((x) => x.id === "metered-1")!;
+    assert.equal(m.windows["5m"]!.uptime, null, "below the public minimum sample");
+    assert.doesNotMatch(JSON.stringify(body), /succeeded|"failed"/);
+  });
+});

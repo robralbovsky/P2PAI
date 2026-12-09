@@ -521,6 +521,23 @@ describe("p2pai end-to-end", () => {
     assert.ok(ledger.totals.completionTokens > 0);
   });
 
+  it("measures what buyers got (operator view) and publishes the OpenRouter provider feed", async () => {
+    const snap = await admin("/admin/metrics");
+    const w = snap.models.find((m: any) => m.id === "mock-echo").windows["5m"];
+    assert.ok(w.succeeded >= 3, `succeeded ${w.succeeded}`);
+    assert.ok(w.uptime > 0 && w.uptime <= 1);
+    assert.ok(w.ttftMs.p50 > 0 && w.throughputTps.p50 > 0);
+    // Sampled once a minute (the first sample at boot, before any host verified), so it may not exist yet here.
+    assert.ok(w.availability === null || (w.availability >= 0 && w.availability <= 1));
+    assert.ok(!snap.models.some((m: any) => m.id === "nope:1b"), "the unknown model 404 above started no series");
+
+    const feed = await fetch(`${base}/network/openrouter/models`);
+    assert.equal(feed.status, 200);
+    const doc = ((await feed.json()) as any).data.find((d: any) => d.id === "mock-echo");
+    assert.equal(doc.schema_version, "2.4");
+    assert.match(doc.output_modalities[0].pricing[0].cost_usd, /^\d+(\.\d+)?$/);
+  });
+
   it("debits the dev buyer's balance by exactly what its requests cost", async () => {
     const { requests } = await admin("/admin/requests?limit=500");
     const spent = requests.filter((r: any) => r.userId === "local-dev").reduce((sum: number, r: any) => sum + r.costMicrocents, 0);

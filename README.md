@@ -108,6 +108,7 @@ ADMIN=$(npm run -s env:get P2P_ADMIN_TOKEN)
 curl -s http://localhost:8787/admin/ledger   -H "Authorization: Bearer $ADMIN"   # tokens credited per node
 curl -s http://localhost:8787/admin/nodes    -H "Authorization: Bearer $ADMIN"   # live state, verification, tok/s
 curl -s http://localhost:8787/admin/requests -H "Authorization: Bearer $ADMIN"   # recent requests + usage
+curl -s http://localhost:8787/admin/metrics  -H "Authorization: Bearer $ADMIN"   # uptime, latency, throughput per model
 ```
 
 The SQLite file is at `orchestrator/data/p2pai.sqlite`. You can open it with `sqlite3`, or any SQLite viewer.
@@ -365,6 +366,25 @@ Run [`006_trusted_hosts_and_batches.sql`](supabase/migrations/006_trusted_hosts_
   price and runs only on idle hosts. Poll `GET /v1/batches/:id`, download `GET /v1/files/:output_file_id/content`, or
   `POST /v1/batches/:id/cancel`. Works with the OpenAI SDKs' `files.create` / `batches.create`. Limits: 5 MB and 10,000
   requests per file, 25 MB stored per account; batches and files are deleted after 7 days.
+
+### Service metrics and the OpenRouter provider feed
+
+OpenRouter measures every provider itself and routes less traffic to one below 95% uptime, so the orchestrator measures
+the same numbers first, per model, over the last 5 minutes, hour and day:
+
+- **Uptime**: successful requests out of successes plus failures. 5xx (including `no_capacity`), mid-stream errors and a 404
+  for a model that was being served are failures. Buyer errors (400, 402) don't count, and 429s are counted apart.
+- **Latency**: time from the request arriving to the first token (waiting for a free host included).
+- **Throughput**: completion tokens per second over the whole request, as OpenRouter computes it.
+- **Availability**: share of minutes in which a verified host served the model (no traffic needed).
+
+`GET /network/metrics` is public: rates only, and `null` until a window has 20 requests. `GET /admin/metrics` adds the request
+counts. Metrics live in memory and start again after a restart.
+
+`GET /network/openrouter/models` is the model feed OpenRouter polls (its provider format, `schema_version` 2.4), priced
+like `/v1/models`. Choose which models to offer and give OpenRouter the ids it needs in the root `.env`:
+`P2P_OPENROUTER_MODELS={"qwen3.5:9b": {"slug": "qwen/qwen3.5-9b", "huggingFaceId": "Qwen/Qwen3.5-9B", "contextLength": 32768}}`
+(also `name`, `maxOutputTokens`, `quantization`). Unset, every served model is listed.
 
 ### API hardening (before external traffic)
 

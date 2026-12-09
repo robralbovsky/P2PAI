@@ -3,6 +3,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { z } from "zod";
 import type { Config } from "../config";
 import type { Store } from "../db/store";
+import type { ServiceMetrics } from "../metrics";
 import type { Registry } from "../nodes/registry";
 import { generateApiKey, generateJoinToken } from "@p2pai/shared/keys";
 import { newId, safeEqual } from "../util/ids";
@@ -27,7 +28,12 @@ export async function createJoinToken(store: Store, userId: string, label: strin
 const OwnedBody = z.object({ userId: z.string().min(1).max(100), label: z.string().min(1).max(100).default("admin") });
 
 export class AdminApi {
-  constructor(private readonly store: Store, private readonly registry: Registry, private readonly cfg: Config) {}
+  constructor(
+    private readonly store: Store,
+    private readonly registry: Registry,
+    private readonly cfg: Config,
+    private readonly metrics?: ServiceMetrics,
+  ) {}
 
   /** Returns true if the request was handled. */
   async handle(req: IncomingMessage, res: ServerResponse, url: URL): Promise<boolean> {
@@ -99,6 +105,11 @@ export class AdminApi {
           { jobs: 0, promptTokens: 0, completionTokens: 0 },
         ),
       });
+      return true;
+    }
+    if (method === "GET" && url.pathname === "/admin/metrics" && this.metrics) {
+      // Everything /network/metrics shows, plus request counts per outcome and rates on any sample size.
+      sendJson(res, 200, this.metrics.snapshot(), { "Cache-Control": "no-store" });
       return true;
     }
     if (method === "GET" && url.pathname === "/admin/requests") {

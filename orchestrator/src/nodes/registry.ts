@@ -145,6 +145,7 @@ export class Registry extends EventEmitter {
    * host reports: a node is billed by its own size, so the price shown for the largest is an upper bound.
    * `trustedNodes` counts vetted hosts (they also serve `<id>:trusted`); `toolNodes` / `trustedToolNodes` those of
    * them that serve tool calling. `created` is when this process first listed the model, stable across calls.
+   * `quantizations` are the distinct labels hosts report for it ("Q4_K_M", "4bit"), in the order first seen.
    */
   listModels() {
     const byId = new Map<
@@ -158,6 +159,7 @@ export class Registry extends EventEmitter {
         toolNodes: number;
         trustedToolNodes: number;
         maxSizeBytes: number | null;
+        quantizations: string[];
         created: number;
       }
     >();
@@ -169,7 +171,7 @@ export class Registry extends EventEmitter {
           created = Math.floor(Date.now() / 1000);
           this.modelFirstSeen.set(m.id, created);
         }
-        const e = byId.get(m.id) ?? { id: m.id, nodes: 0, available: 0, trustedNodes: 0, trustedAvailable: 0, toolNodes: 0, trustedToolNodes: 0, maxSizeBytes: null, created };
+        const e = byId.get(m.id) ?? { id: m.id, nodes: 0, available: 0, trustedNodes: 0, trustedAvailable: 0, toolNodes: 0, trustedToolNodes: 0, maxSizeBytes: null, quantizations: [], created };
         const routable = s.isRoutable(m.id, this.cfg.requireVerified);
         const tools = m.tools === true;
         e.nodes++;
@@ -181,6 +183,7 @@ export class Registry extends EventEmitter {
           if (tools) e.trustedToolNodes++;
         }
         if (m.sizeBytes && m.sizeBytes > (e.maxSizeBytes ?? 0)) e.maxSizeBytes = m.sizeBytes;
+        if (m.quantization && !e.quantizations.includes(m.quantization)) e.quantizations.push(m.quantization);
         byId.set(m.id, e);
       }
     }

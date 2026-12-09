@@ -22,12 +22,14 @@ import type { ApiKeyRecord, Store } from "../db/store";
 import type { CompletionRequest, CompletionResult, Dispatcher } from "../inference/dispatcher";
 import { toOpenAiToolCall } from "../inference/tool-calls";
 import { log } from "../log";
+import { type RequestOutcome, ServiceMetrics, classifyOutcome } from "../metrics";
 import { resolveModelAlias } from "../nodes/model-alias";
 import type { Registry } from "../nodes/registry";
 import { hashSecret } from "@p2pai/shared/keys";
 import { RateLimiter } from "../inference/spend-guard";
 import { newId } from "../util/ids";
 import { HttpError, bearer, errorBody, readJson, sendError, sendJson } from "./http-util";
+import { openRouterModelDocs } from "./openrouter";
 
 /** SSE comments / JSON whitespace keep Cloudflare, OpenRouter and other proxies from timing out a quiet response. */
 const KEEPALIVE_MS = 15_000;
@@ -228,6 +230,8 @@ export class OpenAiApi {
     private readonly registry: Registry,
     private readonly dispatcher: Dispatcher,
     private readonly cfg: Config,
+    /** Uptime, latency and throughput of interactive requests (`/network/metrics`, `/admin/metrics`). */
+    readonly metrics: ServiceMetrics = new ServiceMetrics(),
   ) {
     this.limiter = new RateLimiter(cfg.rateLimitRpm);
   }
@@ -285,6 +289,12 @@ export class OpenAiApi {
       if (m.trustedNodes > 0) data.push(entry(`${m.id}${TRUSTED_SUFFIX}`, true, m.trustedNodes, m.trustedAvailable, m.trustedToolNodes));
     }
     sendJson(res, 200, { object: "list", data });
+  }
+
+  /** The OpenRouter provider feed (`api/openrouter.ts`). */
+  openRouterModels(res: ServerResponse) {
+    const feed = openRouterModelDocs(this.registry.listModels(), { modelPrices: this.cfg.modelPrices, offered: this.cfg.openRouterModels });
+    sendJson(res, 200, feed, { "Cache-Control": "public, max-age=60" });
   }
 
   /**
@@ -394,6 +404,7 @@ export class OpenAiApi {
   }
 
   async chatCompletions(req: IncomingMessage, res: ServerResponse) {
+    const arrivedAt = Date.now();
     const key = await this.authenticate(req);
     this.checkRate(key.id);
     const parsed = parseChatBody(await readJson(req, this.cfg.maxBodyBytes));
@@ -404,6 +415,15 @@ export class OpenAiApi {
     const created = Math.floor(Date.now() / 1000);
     const route = this.resolveRoute(body.model);
     const model = route.id;
+    // Only models we serve, or served recently: a 404 for those means hosts went missing, while a typo'd model id is the
+    // buyer's error and must not create a metrics series (ids are free text).
+    const measured = this.metrics.tracks(model) || this.registry.hasModel(route.model, { trustedOnly: route.trusted });
+    let firstTokenAt: number | null = null;
+    const measure = (outcome: RequestOutcome["outcome"], completionTokens: number) => {
+      if (!measured) return;
+      const now = Date.now();
+      this.metrics.record({ model, outcome, ttftMs: firstTokenAt === null ? null : firstTokenAt - arrivedAt, completionTokens, durationMs: now - arrivedAt });
+    };
 
     const abort = new AbortController();
     res.on("close", () => {
@@ -463,10 +483,12 @@ export class OpenAiApi {
             keepalive = setInterval(() => res.write(": keepalive\n\n"), KEEPALIVE_MS);
           },
           onDelta: (text) => {
+            firstTokenAt ??= Date.now();
             if (stream) res.write(chunk({ content: text }, null));
           },
           // One chunk per call delta: some clients read only tool_calls[0] of a chunk.
           onToolCall: (delta) => {
+            firstTokenAt ??= Date.now();
             if (stream) res.write(chunk({ tool_calls: [delta] }, null));
           },
         },
@@ -476,6 +498,7 @@ export class OpenAiApi {
       // The dispatcher only throws when the database fails mid-request. Before any byte was sent, server.ts
       // answers a plain 500; after, end the response in the format the client is parsing so it never hangs.
       log.error("request failed inside the dispatcher", { requestId: id, err: err instanceof Error ? err.stack : String(err) });
+      measure("failure", 0);
       const failed = { status: "failed" as const, attempts: 0, usage: { promptTokens: 0, completionTokens: 0 }, costMicrocents: 0, error: null };
       if (!res.headersSent) {
         await this.persist(id, failed);
@@ -533,6 +556,7 @@ export class OpenAiApi {
       res.end("data: [DONE]\n\n");
     }
 
+    measure(classifyOutcome(result), result.usage.completionTokens);
     await this.persist(id, result);
     log.info("request finished", {
       requestId: id,

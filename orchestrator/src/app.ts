@@ -14,6 +14,7 @@ import { createHttpServer } from "./api/server";
 import { BatchRunner } from "./inference/batch-runner";
 import { Dispatcher } from "./inference/dispatcher";
 import { log } from "./log";
+import { startAvailabilitySampler } from "./metrics";
 import { Registry } from "./nodes/registry";
 import { Verifier } from "./nodes/verifier";
 import { newId } from "./util/ids";
@@ -66,7 +67,7 @@ export async function startOrchestrator(cfg: Config, store: Store = createStore(
   const server = createHttpServer({
     registry,
     openai,
-    admin: new AdminApi(store, registry, cfg),
+    admin: new AdminApi(store, registry, cfg, openai.metrics),
     batches: new BatchApi(store, openai, cfg, () => batchRunner.kick()),
     store,
     cfg,
@@ -76,6 +77,7 @@ export async function startOrchestrator(cfg: Config, store: Store = createStore(
   await alerts.ready; // founding baseline before any node can verify, so a restart announces nothing
   verifier.start();
   batchRunner.start();
+  const sampler = startAvailabilitySampler(openai.metrics, registry);
   // A host becoming idle may unblock batch work, so look right away instead of on the next tick.
   registry.on("change", () => batchRunner.kick());
 
@@ -108,6 +110,7 @@ export async function startOrchestrator(cfg: Config, store: Store = createStore(
     (stopping ??= (async () => {
       server.state.draining = true;
       alerts.stop(); // before registry.stop(): closing every host socket is not a "grid empty" outage
+      sampler.stop(); // likewise not an availability gap
       verifier.stop();
       await batchRunner.stop(); // in-flight batch lines are aborted and run again after the restart
       const closed = new Promise<void>((r) => server.close(() => r())); // stop accepting connections

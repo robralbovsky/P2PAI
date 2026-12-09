@@ -14,6 +14,7 @@ import {
 } from "@p2pai/shared/limits";
 import { type ModelPriceOverrides, perMillionUsdToMicrocents } from "@p2pai/shared/pricing";
 import { parseCorsOrigins } from "./api/http-util";
+import { parseOpenRouterModels } from "./api/openrouter";
 
 const rootEnv = fileURLToPath(new URL("../../.env", import.meta.url));
 // Real env vars win over .env (loadEnvFile does not overwrite existing keys).
@@ -127,6 +128,8 @@ export const config = {
   reserveCompletionTokens: num("P2P_RESERVE_COMPLETION_TOKENS", 4096),
   /** Per-model prices that override the size tiers (see parseModelPrices). */
   modelPrices: parseModelPrices(env("P2P_MODEL_PRICES")),
+  /** Models offered in the OpenRouter provider feed, with the ids OpenRouter needs (see parseOpenRouterModels). null = all served. */
+  openRouterModels: parseOpenRouterModels(env("P2P_OPENROUTER_MODELS")),
   /** Batch API: largest input file, how many batch requests run at once, how long files are kept. */
   batchMaxFileBytes: num("P2P_BATCH_MAX_FILE_BYTES", DEFAULT_BATCH_MAX_FILE_BYTES),
   batchMaxRequests: num("P2P_BATCH_MAX_REQUESTS", DEFAULT_BATCH_MAX_REQUESTS),
