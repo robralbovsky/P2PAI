@@ -150,7 +150,7 @@ describe("queueing for a busy host", () => {
     assert.deepEqual(refused, []);
   });
 
-  it("answers 503 no_capacity with Retry-After when the wait runs out; losing a slot does not restart the clock", async () => {
+  it("answers 429 no_capacity with Retry-After when the wait runs out; losing a slot does not restart the clock", async () => {
     const d = dispatcher(1_000);
     const a = start(d, "a");
     await until("a runs", () => jobs.length === 1);
@@ -163,12 +163,27 @@ describe("queueing for a busy host", () => {
     complete("a.1"); // b gets the slot; c has ~400 ms left, not a new 1000 ms
     const r = await c;
     const waited = Date.now() - queuedAt;
-    assert.deepEqual([r.status, r.error?.httpStatus, r.error?.code, r.attempts], ["failed", 503, "no_capacity", 0]);
+    assert.deepEqual([r.status, r.error?.httpStatus, r.error?.type, r.error?.code, r.attempts], ["failed", 429, "requests", "no_capacity", 0]);
     assert.ok((r.error?.retryAfterSec ?? 0) > 0);
     assert.ok(waited >= 950 && waited < 1_500, `waited ${waited} ms`);
     complete("b.1");
     assert.deepEqual([(await a).status, (await b).status], ["completed", "completed"]);
     assert.equal(queued(), 0);
+  });
+
+  it("by default answers a new request at once with 429 no_capacity instead of queueing (OpenRouter's rule)", async () => {
+    const d = dispatcher(config.queueTimeoutMs);
+    assert.equal(config.queueTimeoutMs, 0);
+    const a = start(d, "a");
+    await until("a runs", () => jobs.length === 1);
+    const t0 = Date.now();
+    const r = await start(d, "b");
+    assert.deepEqual([r.status, r.error?.httpStatus, r.error?.code, r.error?.retryAfterSec, r.attempts], ["failed", 429, "no_capacity", 5, 0]);
+    assert.ok(Date.now() - t0 < 200, "answered at once");
+    assert.equal(queued(), 0);
+    assert.deepEqual(ids(), ["a.1"], "nothing sent to the busy host");
+    complete("a.1");
+    assert.equal((await a).status, "completed");
   });
 
   it("never queues batch work", async () => {
@@ -177,7 +192,7 @@ describe("queueing for a busy host", () => {
     await until("a runs", () => jobs.length === 1);
     const t0 = Date.now();
     const r = await start(d, "batch", { batch: true });
-    assert.deepEqual([r.error?.httpStatus, r.error?.code], [503, "no_capacity"]);
+    assert.deepEqual([r.error?.httpStatus, r.error?.code], [429, "no_capacity"]);
     assert.ok(Date.now() - t0 < 1_000, "answered at once");
     complete("a.1");
     assert.equal((await a).status, "completed");

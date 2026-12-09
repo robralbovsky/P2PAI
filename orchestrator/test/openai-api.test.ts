@@ -189,11 +189,11 @@ describe("non-streaming keepalive", () => {
   it("sends an error that happens after the commit as an OpenAI error body (status already 200)", async () => {
     run = async () => {
       await sleep(400);
-      return failed({ httpStatus: 503, type: "server_error", code: "no_capacity", message: "No host is currently available for 'm'. Retry shortly.", retryAfterSec: 5 });
+      return failed({ httpStatus: 503, type: "server_error", code: "upstream_failed", message: "All hosts failed (host disconnected). Retry shortly.", retryAfterSec: 5 });
     };
     const res = await chat({});
     assert.equal(res.status, 200);
-    assert.equal(JSON.parse(await res.text()).error.code, "no_capacity");
+    assert.equal(JSON.parse(await res.text()).error.code, "upstream_failed");
   });
 
   it("does not commit a fast request: errors keep their real status", async () => {
@@ -205,9 +205,10 @@ describe("non-streaming keepalive", () => {
 });
 
 describe("Retry-After", () => {
-  it("is sent with 503 no capacity and with the per-account concurrency 429", async () => {
+  it("is sent with the 429 for a busy grid, the 503 after failover gives up, and the per-account concurrency 429", async () => {
     for (const [error, expected] of [
-      [{ httpStatus: 503, type: "server_error", code: "no_capacity", message: "No host.", retryAfterSec: 5 }, "5"],
+      [{ httpStatus: 429, type: "requests", code: "no_capacity", message: "Every host is busy.", retryAfterSec: 5 }, "5"],
+      [{ httpStatus: 503, type: "server_error", code: "upstream_failed", message: "All hosts failed.", retryAfterSec: 5 }, "5"],
       [{ httpStatus: 429, type: "requests", code: "rate_limit_exceeded", message: "Too many requests running at once.", retryAfterSec: 2 }, "2"],
     ] as const) {
       run = async () => failed(error);
@@ -340,7 +341,7 @@ describe("service metrics", () => {
   type PublicView = { models: Array<{ id: string; windows: Record<string, { uptime: number | null; availability: number | null }> }> };
   const metricsFor = (id: string) => openai.metrics.snapshot().models.find((m) => m.id === id)?.windows["5m"];
 
-  it("records served models: success with time to first token, and 503s as failures", async () => {
+  it("records served models: success with time to first token, 503s as failures, 429s apart", async () => {
     served.clear();
     served.add("metered-1");
     run = async (_req, sink) => {
@@ -350,11 +351,14 @@ describe("service metrics", () => {
       return completed("hi");
     };
     await (await chat({ model: "metered-1" })).text();
-    run = async () => failed({ httpStatus: 503, type: "server_error", code: "no_capacity", message: "none", retryAfterSec: 5 });
+    run = async () => failed({ httpStatus: 503, type: "server_error", code: "upstream_failed", message: "none", retryAfterSec: 5 });
+    await (await chat({ model: "metered-1" })).text();
+    run = async () => failed({ httpStatus: 429, type: "requests", code: "no_capacity", message: "busy", retryAfterSec: 5 });
     await (await chat({ model: "metered-1" })).text();
     const w = metricsFor("metered-1")!;
     assert.equal(w.succeeded, 1);
     assert.equal(w.failed, 1);
+    assert.equal(w.rateLimited, 1, "a busy grid is a 429: counted apart, not against uptime");
     assert.equal(w.uptime, 0.5);
     assert.ok(w.ttftMs && w.ttftMs.p50 >= 25, `ttft ${JSON.stringify(w.ttftMs)}`);
     served.clear();

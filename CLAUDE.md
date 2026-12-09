@@ -239,7 +239,7 @@ Read it before changing anything; update it when a decision changes.
       the model id buyers see (`:trusted` separate). Only models served when the request arrived, or already tracked, are
       recorded, so a typo'd id never starts a series and a 404 for a tracked model is a failure (hosts went missing).
       Rules (`classifyOutcome`): uptime = success / (success + failure); 5xx and 404 fail; other 4xx are buyer errors and 429 is
-      counted apart. OpenRouter also counts 401/402 and every 5xx (our `no_capacity` 503 included) against a provider.
+      counted apart (a busy grid is a 429, so it never lowers uptime). OpenRouter also counts 401/402 and every 5xx against a provider.
       Latency = arrival → first text or tool delta; throughput = completion tokens / whole request time; availability = share of
       minutes with a verified host (`startAvailabilitySampler`, 60 s, unref'd, stopped on shutdown). Batch lines are not measured.
     - One-minute buckets kept 24 h, log-scale histograms (bins 10% wide, percentiles within ~5%), at most
@@ -262,8 +262,11 @@ Read it before changing anything; update it when a decision changes.
    balance ≤ 0 → 402 `insufficient_quota`.
 2. Router picks a node: online, authenticated, verified, idle, not in cooldown/quarantine, has the
    model (and offers tools for it, if the request has tools or tool turns), has a free slot → least active jobs, then highest
-   measured tok/s. If all are busy, waits up to `P2P_QUEUE_TIMEOUT_MS` (batch work doesn't wait), then 503 `no_capacity`.
-   A free slot wakes every queued request and is not reserved: the dispatcher re-checks it (`Registry.canTake`) with no `await`
+   measured tok/s. If all are busy, a new request gets 429 `no_capacity` (type `requests`, `Retry-After`) at once:
+   `P2P_QUEUE_TIMEOUT_MS` defaults to 0 because OpenRouter counts every 5xx against uptime and asks providers for an early 429
+   instead of queueing (it then tries another provider). A failover attempt waits up to `P2P_FAILOVER_WAIT_MS` (15 s) for another
+   host, since the buyer already has part of the answer, then 503 `upstream_failed`. Batch work never waits.
+   A free slot wakes every waiting request and is not reserved: the dispatcher re-checks it (`Registry.canTake`) with no `await`
    before the job starts, and a request that lost it waits again for the rest of its time, with the host still eligible.
 3. `infer` frame goes to the node; `chunk` frames (text, tool-call deltas) stream back and are forwarded as SSE.
 4. First-token timeout (cold model load) and inter-token stall timeout guard every attempt.
@@ -352,7 +355,8 @@ from `.env` are seeded as secrets of the user `local-dev`.
 | `P2P_MAX_ATTEMPTS` | `3` | Attempts per request (failover) |
 | `P2P_FIRST_TOKEN_TIMEOUT_MS` | `120000` | Allows cold model load |
 | `P2P_STALL_TIMEOUT_MS` | `30000` | Max gap between tokens |
-| `P2P_QUEUE_TIMEOUT_MS` | `15000` | Wait for a free node (per attempt) before 503; default in `shared/src/limits.ts`, quoted on `/docs` |
+| `P2P_QUEUE_TIMEOUT_MS` | `0` | How long a new request waits for a free node before 429 `no_capacity` (0 = at once, OpenRouter's rule); default in `shared/src/limits.ts`, quoted on `/docs` |
+| `P2P_FAILOVER_WAIT_MS` | `15000` | How long a failover attempt waits for another free node before 503 `upstream_failed` |
 | `P2P_TOOL_CALL_TIMEOUT_MS` | `180000` | Requests offering tools: first-token and stall timeouts are at least this (Ollama sends a tool call only once complete) |
 | `P2P_NONSTREAM_KEEPALIVE_MS` | `60000` | Non-streaming request still running after this: send 200 + a newline every 15 s (beats Cloudflare's 100 s first-byte limit) |
 | `P2P_REBENCH_INTERVAL_MS` | `21600000` | Re-verify every 6 h |
@@ -425,8 +429,8 @@ balance enforcement~~ (both done in Phase 3), daily ledger roll-ups (free-tier D
   Consider letting Stripe handle pricing for connected accounts (no platform Connect fees) instead of the $2/active-account plan.
 - Signed agent releases (single binary, macOS launchd plist for auto-start), auto-update channel.
 - OpenRouter provider listing: ✅ metrics (`/network/metrics`, `/admin/metrics`) and provider feed (`/network/openrouter/models`),
-  decision 22. Next: decide whether `no_capacity` should be an early 429 (OpenRouter counts 503 against uptime and asks
-  providers to return 429 instead of queueing), publish a privacy/data policy, then apply.
+  decision 22; ✅ a busy grid is an immediate 429 `no_capacity` (request lifecycle step 2). Next: publish a privacy/data
+  policy, set up monthly invoicing to OpenRouter, then apply.
 
 ### Phase 4 — Autonomous ops & marketing scripts
 - Synthetic canary requests per model every N minutes; auto-alerts (free: Discord/Telegram webhook).

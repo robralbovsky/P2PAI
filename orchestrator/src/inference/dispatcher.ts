@@ -92,7 +92,8 @@ export interface CompletionResult {
   error: DispatchError | null;
 }
 
-/** Hosts free up or reconnect within seconds; a running request of the same account usually ends sooner. */
+/** Hosts free up or reconnect within seconds; a running request of the same account usually ends sooner. A busy grid is a
+ *  429 (no_capacity), not a 503: OpenRouter counts 5xx against our uptime and moves a 429'd request to another provider. */
 export const RETRY_AFTER_NO_CAPACITY_SEC = 5;
 export const RETRY_AFTER_CONCURRENCY_SEC = 2;
 
@@ -268,8 +269,10 @@ export class Dispatcher {
 
     while (attempts < this.cfg.maxAttempts) {
       if (signal.aborted) return result("client_closed", null, null);
-      // Batch work never waits in line behind interactive traffic: the batch runner retries it later.
-      const queueUntil = Date.now() + (req.batch ? 0 : this.cfg.queueTimeoutMs);
+      // Batch work never waits in line behind interactive traffic: the batch runner retries it later. A new request waits
+      // queueTimeoutMs (default 0: an immediate 429); a failover waits longer, since the buyer already has part of the answer.
+      const waitMs = req.batch ? 0 : attempts === 0 ? this.cfg.queueTimeoutMs : this.cfg.failoverWaitMs;
+      const queueUntil = Date.now() + waitMs;
       let node: NodeSession | null;
       do {
         node = await this.registry.waitForNode(req.model, exclude, Math.max(0, queueUntil - Date.now()), signal, filter);
@@ -280,12 +283,20 @@ export class Dispatcher {
       } while (node && !signal.aborted && !this.registry.canTake(node, req.model, filter));
       if (signal.aborted) return result("client_closed", null, null);
       if (!node) {
-        const msg = attempts === 0 ? `No host is currently available for '${req.model}'. Retry shortly.` : `All hosts failed (${lastFailure}). Retry shortly.`;
+        if (attempts === 0) {
+          return result("failed", null, {
+            httpStatus: 429,
+            type: "requests",
+            code: "no_capacity",
+            message: `Every host serving '${req.model}' is busy right now. Retry shortly.`,
+            retryAfterSec: RETRY_AFTER_NO_CAPACITY_SEC,
+          });
+        }
         return result("failed", null, {
           httpStatus: 503,
           type: "server_error",
-          code: attempts === 0 ? "no_capacity" : "upstream_failed",
-          message: msg,
+          code: "upstream_failed",
+          message: `All hosts failed (${lastFailure}). Retry shortly.`,
           retryAfterSec: RETRY_AFTER_NO_CAPACITY_SEC,
         });
       }

@@ -278,7 +278,11 @@ export default async function DocsPage() {
           rows={[
             ["Requests per key", `${DEFAULT_RATE_LIMIT_RPM} per minute, across chat completions, file uploads and batch creation`, "429 rate_limit_exceeded with Retry-After"],
             ["Requests running at once", `${DEFAULT_MAX_CONCURRENT_PER_USER} per account (batch work doesn't count)`, "429 rate_limit_exceeded with Retry-After"],
-            ["Waiting for a free host", `Up to ${DEFAULT_QUEUE_TIMEOUT_MS / 1000} seconds`, "503 no_capacity with Retry-After"],
+            [
+              "Waiting for a free host",
+              DEFAULT_QUEUE_TIMEOUT_MS > 0 ? `Up to ${DEFAULT_QUEUE_TIMEOUT_MS / 1000} seconds` : "None: when every host is busy, the answer comes at once",
+              "429 no_capacity with Retry-After",
+            ],
             ["Spend limit per key", "Optional, set on the API dashboard", "402 key_spend_limit_reached"],
             ["Request body", "4 MB", "413"],
             ["Batch input file", `${DEFAULT_BATCH_MAX_FILE_BYTES / MB} MB and ${DEFAULT_BATCH_MAX_REQUESTS.toLocaleString("en-US")} requests`, "413 or 400 invalid_batch_input"],
@@ -312,9 +316,10 @@ export default async function DocsPage() {
             ["404", "invalid_request_error / not_found", "Unknown endpoint, file or batch.", "No"],
             ["413", "invalid_request_error", "Body too large.", "No"],
             ["429", "requests / rate_limit_exceeded", "Per-key rate or per-account concurrency limit.", "Yes, after Retry-After"],
+            ["429", "requests / no_capacity", "Every host serving the model is busy right now. Not charged.", "Yes, after Retry-After"],
             ["500", "server_error / internal_error", "Our side failed.", "Yes"],
             ["502", "server_error / upstream_failed", "Every host attempt failed, or a host failed while writing a tool call. Not charged.", "Yes"],
-            ["503", "server_error / no_capacity, upstream_failed, service_unavailable", "No free host, or the API is restarting.", "Yes, after Retry-After"],
+            ["503", "server_error / upstream_failed, service_unavailable", "A host failed and no other was free to continue, or the API is restarting.", "Yes, after Retry-After"],
           ]}
         />
       </Section>

@@ -185,9 +185,10 @@ describe("p2pai end-to-end", () => {
       P2P_DEV_JOIN_TOKEN: JOIN,
       P2P_FIRST_TOKEN_TIMEOUT_MS: "10000",
       P2P_STALL_TIMEOUT_MS: "5000",
-      P2P_QUEUE_TIMEOUT_MS: "5000",
+      // New requests use the default: no wait, 429 when every host is busy. Failover waits up to 5 s for another host.
+      P2P_FAILOVER_WAIT_MS: "5000",
       P2P_MAX_CONCURRENT_PER_USER: "2",
-      // Above the 5 s queue timeout, so a quick 503 keeps its status; below the 10 s first-token timeout.
+      // Above the 5 s failover wait, so a quick 503 keeps its status; below the 10 s first-token timeout.
       P2P_NONSTREAM_KEEPALIVE_MS: "7000",
       P2P_BATCH_MAX_STORAGE_BYTES: "200000",
     });

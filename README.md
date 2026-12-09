@@ -372,8 +372,8 @@ Run [`006_trusted_hosts_and_batches.sql`](supabase/migrations/006_trusted_hosts_
 OpenRouter measures every provider itself and routes less traffic to one below 95% uptime, so the orchestrator measures
 the same numbers first, per model, over the last 5 minutes, hour and day:
 
-- **Uptime**: successful requests out of successes plus failures. 5xx (including `no_capacity`), mid-stream errors and a 404
-  for a model that was being served are failures. Buyer errors (400, 402) don't count, and 429s are counted apart.
+- **Uptime**: successful requests out of successes plus failures. 5xx, mid-stream errors and a 404 for a model that was
+  being served are failures. Buyer errors (400, 402) don't count, and 429s (a busy grid included) are counted apart.
 - **Latency**: time from the request arriving to the first token (waiting for a free host included).
 - **Throughput**: completion tokens per second over the whole request, as OpenRouter computes it.
 - **Availability**: share of minutes in which a verified host served the model (no traffic needed).
@@ -484,7 +484,7 @@ file in `supabase/migrations/` exactly as written, so you don't need a Supabase 
 |---|---|
 | API | `/v1/models` and `/v1/chat/completions` (stream and non-stream), with OpenAI tool calling (`tools`, `tool_choice`, `parallel_tool_calls`) on hosts that offer it. OpenAI error envelope. `stream_options.include_usage`. Usage is also attached to the final chunk. SSE keepalives during cold model loads; whitespace keepalive for non-streaming requests past 60 s. `Retry-After` on every 429 and 503. `/v1/*` open to every browser origin. Failed requests are free. |
 | Auth | Supabase email/password accounts. Buyer API keys and host join tokens belong to a user and are stored as SHA-256 hashes. Hosts enroll once with a join token, then authenticate with their node ID and secret. |
-| Routing | Picks the node with the fewest active jobs, then the highest measured tok/s. Waits for capacity up to `P2P_QUEUE_TIMEOUT_MS` (default 15 s); a request that loses a freed slot to another one keeps waiting. |
+| Routing | Picks the node with the fewest active jobs, then the highest measured tok/s. When every host is busy, a new request gets `429 no_capacity` with `Retry-After` at once (`P2P_QUEUE_TIMEOUT_MS`, default 0, makes it wait instead). A failover waits up to `P2P_FAILOVER_WAIT_MS` (default 15 s) for another host; a request that loses a freed slot to another one keeps waiting. |
 | Failover | First-token and stall timeouts. If a node disconnects or errors, the request moves to another node and continues from the text already delivered (up to 3 attempts). If the client disconnects, the job is cancelled on the node. |
 | Health | WebSocket pings, 10 s heartbeats, 35 s dead-node detection. Repeated failures put a node in cooldown, which ends automatically. Agents reconnect with backoff and jitter. On boot, the orchestrator cleans up state left by the previous run. Graceful SIGTERM drain. `/health` checks the DB. |
 | Verification | Nonce-echo benchmark. tok/s is measured by the orchestrator, not reported by the host. Bandwidth-ceiling spoof detection, which quarantines the node. Re-verification every 6 h and whenever the node's model list changes. |
@@ -503,9 +503,10 @@ These are tracked in the CLAUDE.md roadmap.
 
 - **Dashboard shows "Orchestrator unreachable"** on Vercel: `NEXT_PUBLIC_ORCHESTRATOR_URL` must be the public `https://` tunnel URL
   (not localhost), and you have to redeploy after changing it.
-- **`503 no_capacity`**: every node with the model stayed busy, paused (user active or on battery) or in cooldown for
-  the whole wait (`P2P_QUEUE_TIMEOUT_MS`, default 15 s).
-  Check `GET /admin/nodes` and look at `live.availability.reason`.
+- **`429 no_capacity`**: every node with the model is busy, paused (user active or on battery) or in cooldown. New requests
+  don't wait (`P2P_QUEUE_TIMEOUT_MS`, default 0), so OpenRouter can send them to another provider and SDKs retry after
+  `Retry-After`. Check `GET /admin/nodes` and look at `live.availability.reason`.
+- **`503 upstream_failed`**: a host failed mid-request and no other host freed up within `P2P_FAILOVER_WAIT_MS` (15 s).
 - **`404 model_not_found`**: the model ID must match exactly what `GET /v1/models` lists. A node that hasn't passed
   verification yet isn't listed.
 - **Agent logs `backend unreachable`**: start Ollama or `mlx_lm.server`. The agent picks it up within 60 s, without a restart.
