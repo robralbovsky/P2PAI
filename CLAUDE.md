@@ -110,6 +110,8 @@ Read it before changing anything; update it when a decision changes.
     Scheduler on Windows) are per-shell, carry no join token (they reuse the saved identity) and never auto-restart.
     `/host` is public: signed out it is the setup guide + security FAQ (`web/app/host/host-info.tsx`, every claim checked
     against the agent's code: update it when the agent or protocol changes); signed in it is the host dashboard.
+    `/privacy` (`web/app/privacy/page.tsx`, linked from the footer) is the privacy and data policy OpenRouter requires: every
+    statement is checked against what the web app, orchestrator, agent and migrations collect and keep. Update it whenever that changes.
     Live network status (landing strip, `/host` pill, `components/grid-status.tsx`) comes from `/api/grid`, a CDN-cached (15 s)
     proxy of `/health` (`nodesOnline`, `nodesVerified`, `nodesAvailable`, `models`), re-validated in the browser (`web/lib/grid.ts`).
     Orchestrator down → "status unavailable" with no counts, never "0 nodes". Public `/api/*` proxies skip `proxy.ts` (no Set-Cookie); pages pass through it (session refresh, `/buyer` guard, `?ref=` capture, decision 20).

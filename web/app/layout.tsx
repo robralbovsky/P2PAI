@@ -62,6 +62,17 @@ export default async function RootLayout({ children }: { children: React.ReactNo
           </div>
         </header>
         <main className="mx-auto max-w-6xl px-6 py-10">{children}</main>
+        <footer className="border-t border-zinc-800/80">
+          <div className="mx-auto flex max-w-6xl flex-wrap items-center gap-x-6 gap-y-2 px-6 py-6 text-xs text-zinc-500">
+            <span>© {new Date().getFullYear()} VRAMGrid</span>
+            <Link href="/privacy" className="hover:text-zinc-300">
+              Privacy
+            </Link>
+            <Link href="/docs" className="hover:text-zinc-300">
+              API docs
+            </Link>
+          </div>
+        </footer>
       </body>
     </html>
   );
