@@ -36,7 +36,7 @@ Read it before changing anything; update it when a decision changes.
 | `host-agent/`   | CLI run by hosts. Detects hardware, connects **outbound** over WebSocket (no open ports, NAT-safe), reports idle status, runs inference (and tool calling, never executing tools) against a local backend. `doctor` subcommand (`src/doctor.ts`): read-only pre-flight check with fixes per failure. |
 | `web/`          | Next.js 16 + Tailwind 4 + Supabase Auth. Landing, Host dashboard, Buyer dashboard. Reads/writes Supabase directly under RLS. The service-role key is used only by the Stripe webhook (`lib/supabase/admin.ts`). |
 | `shared/`       | Wire protocol (zod), key/token generation + hashing (`@p2pai/shared/keys`, server-only), pricing (`@p2pai/shared/pricing`), published API limits (`@p2pai/shared/limits`: orchestrator defaults and the numbers the web quotes). One source of truth for every workspace. |
-| `supabase/migrations/` | Postgres schema + RLS, numbered and idempotent (`001_init.sql`, `002_stripe_credits.sql`, `003_starter_credits.sql`, `004_credit_spending.sql`, `005_host_earnings.sql`, `006_trusted_hosts_and_batches.sql`, `007_key_spend_limits.sql`, `008_api_hardening.sql`, `009_referral_attribution.sql`), pasted into the Supabase SQL editor in order; the orchestrator never runs DDL. Tests apply every file. |
+| `supabase/migrations/` | Postgres schema + RLS, numbered and idempotent (`001_init.sql`, `002_stripe_credits.sql`, `003_starter_credits.sql`, `004_credit_spending.sql`, `005_host_earnings.sql`, `006_trusted_hosts_and_batches.sql`, `007_key_spend_limits.sql`, `008_api_hardening.sql`, `009_referral_attribution.sql`, `010_signup_attribution.sql`), pasted into the Supabase SQL editor in order; the orchestrator never runs DDL. Tests apply every file. |
 
 ### Key decisions (and why)
 1. **TypeScript everywhere (Node ≥ 22.13).** One language, one toolchain, shared protocol types.
@@ -230,6 +230,16 @@ Read it before changing anything; update it when a decision changes.
     - Buyers: SSE `delta.tool_calls`, one call delta per chunk; non-streaming `message.tool_calls` with `content: null` when there
       is no text. Requests offering tools get `P2P_TOOL_CALL_TIMEOUT_MS` (180 s) as first-token and stall timeout at least, because
       Ollama sends a call only when it is complete.
+
+22. **AI search visibility (GEO) pages state only checked facts** (`web/lib/geo.ts`, `LAST_VERIFIED`). `/ai-info` (fact sheet for
+    assistants), `/compare/*` (three comparison pages, each with a `FAQPage` JSON-LD built from the same strings it shows) and
+    `/llms.txt` (route handler, live model list with a fallback) take prices and limits from `@p2pai/shared`, and tool-calling
+    availability from the live catalog. Competitor claims stay general; re-check every claim and bump `LAST_VERIFIED` when the
+    product changes. `app/robots.ts` names the AI crawlers explicitly; `app/sitemap.ts` lists `PUBLIC_PATHS`; the proxy skips
+    robots.txt / sitemap.xml / llms.txt. The global footer links all of them.
+    Signup asks an optional "How did you hear about VRAMGrid?" (`components/hear-about-fields.tsx`, `lib/attribution.ts`); answers
+    ride in the signup's user metadata and an `auth.users` trigger copies them to `signup_attribution` (`010`, operator-only, never
+    blocks a signup; the SQL lists must match `lib/attribution.ts`, tested in `rls.test.ts`).
 
 ### Request lifecycle
 1. Buyer sends `POST /v1/chat/completions` with `Authorization: Bearer <api key>` (stored as SHA-256). A `:trusted`

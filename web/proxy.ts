@@ -76,8 +76,9 @@ function forgetRef(request: NextRequest, response: NextResponse) {
 
 export const config = {
   // No session needed (and no Set-Cookie, so the CDN can cache the public /api/grid and /api/founding-slots,
-  // and link-preview crawlers get social cards and icons without a Supabase round-trip): skip the proxy.
+  // and link-preview crawlers get social cards and icons without a Supabase round-trip): skip the proxy. Same for the
+  // crawler files (robots.txt, sitemap.xml, llms.txt), so the CDN can cache them.
   matcher: [
-    "/((?!_next/static|_next/image|favicon.ico|api/stripe/webhook|api/grid|api/founding-slots|(?:.*/)?(?:opengraph-image|twitter-image|apple-icon)|.*\\.(?:svg|png|jpg|jpeg|gif|webp)$).*)",
+    "/((?!_next/static|_next/image|favicon.ico|robots\\.txt|sitemap\\.xml|llms\\.txt|api/stripe/webhook|api/grid|api/founding-slots|(?:.*/)?(?:opengraph-image|twitter-image|apple-icon)|.*\\.(?:svg|png|jpg|jpeg|gif|webp)$).*)",
   ],
 };

@@ -1,9 +1,11 @@
 // Row Level Security in supabase/migrations/001_init.sql, exercised as real `authenticated`
 // users on Postgres (PGlite). This is what protects the web app's direct Supabase access.
+import { randomUUID } from "node:crypto";
 import { after, before, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import type { PGlite } from "@electric-sql/pglite";
 import { HOST_CREDIT_BONUS, HOST_PAYOUT_SHARE, STARTER_CREDIT_MICROCENTS as STARTER } from "@p2pai/shared/pricing";
+import { AI_ASSISTANTS, ATTRIBUTION_SOURCES, parseAttribution } from "../../web/lib/attribution";
 import { referralCodeFor } from "../../web/lib/referral";
 import { applyMigrations, asServiceRole, asUser, createUsers, startPglite } from "./pglite";
 
@@ -544,5 +546,70 @@ describe("Referral attribution (009_referral_attribution.sql)", () => {
     await asUser(db, BOB, async () => {
       await assert.rejects(q("update profiles set referred_by = 'again' where id = $1", [BOB]), /already has a referrer/);
     });
+  });
+});
+
+describe("Signup attribution (010_signup_attribution.sql)", () => {
+  let db: PGlite;
+  const q = (sql: string, params: unknown[] = []) => db.query<Record<string, unknown>>(sql, params);
+  const DAN = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+  const ERIN = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
+  const FAY = "ffffffff-ffff-4fff-8fff-ffffffffffff";
+  const GUS = "99999999-9999-4999-8999-999999999999";
+  const signUp = (id: string, meta: unknown) =>
+    q("insert into auth.users (id, email, raw_user_meta_data) values ($1, $2, $3)", [id, `${id.slice(0, 8)}@example.test`, meta === undefined ? null : JSON.stringify(meta)]);
+  const row = async (id: string) =>
+    (await q("select source, ai_assistant, ai_prompt from signup_attribution where user_id = $1", [id])).rows[0] ?? null;
+
+  before(async () => {
+    ({ db } = await startPglite());
+  });
+  after(() => db.close());
+
+  it("stores what the web's parser sends, for every source and assistant it offers", async () => {
+    const form = new Map([
+      ["hear_source", "ai_assistant"],
+      ["ai_assistant", "perplexity"],
+      ["ai_prompt", "cheapest openai compatible api for llama"],
+    ]);
+    await signUp(DAN, { attribution: parseAttribution(form) });
+    assert.deepEqual(await row(DAN), { source: "ai_assistant", ai_assistant: "perplexity", ai_prompt: "cheapest openai compatible api for llama" });
+    // The SQL lists match lib/attribution.ts: every id the form offers survives the trigger and the table's checks.
+    for (const src of ATTRIBUTION_SOURCES) {
+      const id = randomUUID();
+      await signUp(id, { attribution: { source: src.id } });
+      assert.equal((await row(id))?.source, src.id);
+    }
+    for (const ai of AI_ASSISTANTS) {
+      const id = randomUUID();
+      await signUp(id, { attribution: { source: "ai_assistant", ai_assistant: ai.id } });
+      assert.equal((await row(id))?.ai_assistant, ai.id);
+    }
+  });
+
+  it("never blocks a signup: no answer → no row, bad values are dropped", async () => {
+    await signUp(ERIN, undefined);
+    assert.equal(await row(ERIN), null);
+    await signUp(FAY, { attribution: { source: "tv-ad", ai_prompt: "x" } });
+    assert.equal(await row(FAY), null);
+    await signUp(GUS, { attribution: { source: "ai_assistant", ai_assistant: "hal9000", ai_prompt: "p".repeat(900) } });
+    const r = await row(GUS);
+    assert.equal(r?.ai_assistant, null);
+    assert.equal((r?.ai_prompt as string).length, 500);
+    const created = await q("select count(*)::int as n from profiles where id = any($1::uuid[])", [[ERIN, FAY, GUS]]);
+    assert.equal(created.rows[0]!.n, 3, "every account was still created");
+  });
+
+  it("is operator-only: signed-in users can't read or write it", async () => {
+    await asUser(db, DAN, async () => {
+      await assert.rejects(q("select * from signup_attribution"), /permission denied/);
+      await assert.rejects(q("insert into signup_attribution (user_id, source) values ($1, 'search')", [DAN]), /permission denied/);
+      await assert.rejects(q("select public.capture_signup_attribution()"), /permission denied|trigger functions can only be called as triggers/);
+    });
+  });
+
+  it("re-running migrations keeps the answers", async () => {
+    await applyMigrations(db);
+    assert.equal((await row(DAN))?.ai_assistant, "perplexity");
   });
 });

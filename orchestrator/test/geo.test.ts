@@ -1,0 +1,75 @@
+// AI search visibility helpers (web/lib/geo.ts) and the signup attribution parser (web/lib/attribution.ts).
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import { STARTER_CREDIT_MICROCENTS, formatUsd } from "@p2pai/shared/pricing";
+import { MAX_AI_PROMPT_CHARS, parseAttribution } from "../../web/lib/attribution";
+import { AI_CRAWLERS, COMPARE_PAGES, PUBLIC_PATHS, faqJsonLd, jsonLdString, llmsTxt } from "../../web/lib/geo";
+
+const form = (entries: Record<string, string>) => new Map(Object.entries(entries));
+
+describe("llms.txt", () => {
+  const live = llmsTxt({ siteUrl: "https://vramgrid.com/", apiUrl: "https://api.vramgrid.com", models: ["llama3.2:3b", "qwen3.5:4b"] });
+
+  it("states the endpoint, starter credit and founding share from the shared constants", () => {
+    assert.match(live, /^# VRAMGrid\n\n> /);
+    assert.ok(live.includes("https://api.vramgrid.com/v1 "));
+    assert.ok(live.includes(`${formatUsd(STARTER_CREDIT_MICROCENTS)} for every new account`));
+    assert.ok(live.includes("Founding Hosts keep 100%"));
+  });
+
+  it("lists live models, or the fallback families when the catalog is unreadable", () => {
+    assert.ok(live.includes("- llama3.2:3b\n- qwen3.5:4b"));
+    const offline = llmsTxt({ siteUrl: "https://vramgrid.com", apiUrl: "https://api.vramgrid.com", models: null });
+    for (const m of ["qwen3.5", "flint-1.1", "gemma4", "qwen2.5-coder", "llama3.2"]) assert.ok(offline.includes(`- ${m}\n`), m);
+  });
+
+  it("links every comparison page and /ai-info with absolute URLs", () => {
+    for (const p of COMPARE_PAGES) assert.ok(live.includes(`(https://vramgrid.com${p.path})`), p.path);
+    assert.ok(live.includes("(https://vramgrid.com/ai-info)"));
+  });
+});
+
+describe("crawler lists", () => {
+  it("names every AI crawler the strategy requires and keeps comparisons public", () => {
+    for (const bot of ["OAI-SearchBot", "ChatGPT-User", "Claude-SearchBot", "Claude-User", "PerplexityBot", "Googlebot", "Bingbot"]) {
+      assert.ok((AI_CRAWLERS as readonly string[]).includes(bot), bot);
+    }
+    for (const p of [...COMPARE_PAGES.map((c) => c.path), "/ai-info", "/docs"]) assert.ok((PUBLIC_PATHS as readonly string[]).includes(p), p);
+  });
+});
+
+describe("FAQPage JSON-LD", () => {
+  it("is schema.org FAQPage and can't break out of its script tag", () => {
+    const ld = faqJsonLd([{ q: "Is it </script><b>?", a: "Yes." }]);
+    assert.equal(ld["@type"], "FAQPage");
+    assert.equal(ld.mainEntity[0]!.acceptedAnswer.text, "Yes.");
+    const s = jsonLdString(ld);
+    assert.ok(!s.includes("<"));
+    assert.deepEqual(JSON.parse(s), ld);
+  });
+});
+
+describe("signup attribution parser", () => {
+  it("is optional: nothing chosen or an unknown source saves nothing", () => {
+    assert.equal(parseAttribution(form({})), null);
+    assert.equal(parseAttribution(form({ hear_source: "" })), null);
+    assert.equal(parseAttribution(form({ hear_source: "billboard" })), null);
+  });
+
+  it("keeps the AI fields only for the AI assistant source", () => {
+    assert.deepEqual(parseAttribution(form({ hear_source: "search", ai_assistant: "claude", ai_prompt: "x" })), { source: "search" });
+    assert.deepEqual(parseAttribution(form({ hear_source: "ai_assistant", ai_assistant: "claude", ai_prompt: "  best\n\tcheap  api " })), {
+      source: "ai_assistant",
+      ai_assistant: "claude",
+      ai_prompt: "best cheap api",
+    });
+    assert.deepEqual(parseAttribution(form({ hear_source: "ai_assistant", ai_assistant: "skynet", ai_prompt: "   " })), { source: "ai_assistant" });
+  });
+
+  it("cuts long prompts by code point, never leaving half an emoji", () => {
+    const r = parseAttribution(form({ hear_source: "ai_assistant", ai_prompt: "😀".repeat(MAX_AI_PROMPT_CHARS + 10) }));
+    assert.equal(Array.from(r!.ai_prompt!).length, MAX_AI_PROMPT_CHARS);
+    assert.doesNotThrow(() => JSON.parse(JSON.stringify(r)));
+    assert.ok(!/[\ud800-\udbff](?![\udc00-\udfff])/.test(r!.ai_prompt!));
+  });
+});

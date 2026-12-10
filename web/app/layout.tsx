@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import { SITE_URL } from "@/lib/env";
+import { COMPARE_PAGES } from "@/lib/geo";
 import { currentUser } from "@/lib/supabase/server";
 import { signOut } from "./auth/actions";
 import "./globals.css";
@@ -62,7 +63,50 @@ export default async function RootLayout({ children }: { children: React.ReactNo
           </div>
         </header>
         <main className="mx-auto max-w-6xl px-6 py-10">{children}</main>
+        <footer className="mt-10 border-t border-zinc-800/80">
+          <div className="mx-auto grid max-w-6xl gap-8 px-6 py-10 text-sm sm:grid-cols-3">
+            <div>
+              <div className="font-semibold tracking-tight text-zinc-200">VRAMGrid</div>
+              <p className="mt-2 text-zinc-500">Open-weight LLMs on community GPUs, behind one OpenAI-compatible API.</p>
+            </div>
+            <FooterLinks
+              title="Product"
+              links={[
+                { href: "/docs", label: "API docs" },
+                { href: "/pricing", label: "Pricing" },
+                { href: "/host", label: "Become a host" },
+                { href: "/ai-info", label: "AI Info" },
+                { href: "/llms.txt", label: "llms.txt", plain: true },
+              ]}
+            />
+            <FooterLinks title="Compare" links={COMPARE_PAGES.map((p) => ({ href: p.path, label: p.label }))} />
+          </div>
+        </footer>
       </body>
     </html>
+  );
+}
+
+/** `plain` links (route handlers such as /llms.txt) are ordinary anchors: Link would try to prefetch them as pages. */
+function FooterLinks({ title, links }: { title: string; links: { href: string; label: string; plain?: boolean }[] }) {
+  return (
+    <nav aria-label={title}>
+      <div className="text-xs font-medium uppercase tracking-wider text-zinc-500">{title}</div>
+      <ul className="mt-3 space-y-2">
+        {links.map((l) => (
+          <li key={l.href}>
+            {l.plain ? (
+              <a href={l.href} className="text-zinc-400 hover:text-zinc-100">
+                {l.label}
+              </a>
+            ) : (
+              <Link href={l.href} className="text-zinc-400 hover:text-zinc-100">
+                {l.label}
+              </Link>
+            )}
+          </li>
+        ))}
+      </ul>
+    </nav>
   );
 }
