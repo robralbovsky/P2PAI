@@ -1,6 +1,6 @@
-// Next.js 16 proxy (formerly middleware): refresh the Supabase session cookie on every request, keep signed-out users
-// out of the buyer dashboard, and carry ?ref= referral codes to the account (lib/referral.ts). /host is public:
-// signed-out visitors get the setup guide and security FAQ; the page itself only queries host data for a signed-in user.
+// Next.js 16 proxy (formerly middleware): refresh the Supabase session cookie on every request and carry ?ref= referral
+// codes to the account (lib/referral.ts). /host and /buyer are public: signed-out visitors get the setup guide or the API
+// overview; each page queries account data only for a signed-in user, under RLS.
 import { createServerClient } from "@supabase/ssr";
 import { NextResponse, type NextRequest } from "next/server";
 import { SUPABASE_CONFIGURED, SUPABASE_KEY, SUPABASE_URL } from "./lib/env";
@@ -32,13 +32,6 @@ export async function proxy(request: NextRequest) {
   const pendingRef = linkRef ?? parseReferralCode(request.cookies.get(REF_COOKIE)?.value);
   const attached = user && pendingRef ? await attachReferral(supabase, user.id, pendingRef) : false;
 
-  const path = request.nextUrl.pathname;
-  if (!user && path.startsWith("/buyer")) {
-    const url = request.nextUrl.clone();
-    url.pathname = "/login";
-    url.search = `?next=${encodeURIComponent(path)}`;
-    response = NextResponse.redirect(url);
-  }
   return attached ? forgetRef(request, response) : rememberRef(request, response, linkRef);
 }
 

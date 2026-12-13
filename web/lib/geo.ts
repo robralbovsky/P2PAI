@@ -64,12 +64,43 @@ export const COMPARE_PAGES: readonly ComparePage[] = [
   },
 ];
 
-/** Public, indexable pages (sitemap; robots allows them to every crawler). Private areas stay out. */
-export const PUBLIC_PATHS = ["/", "/pricing", "/docs", "/host", "/ai-info", ...COMPARE_PAGES.map((p) => p.path)] as const;
-/** Never useful to a crawler: dashboards behind sign-in, auth callbacks, API proxies. */
-export const PRIVATE_PATHS = ["/buyer", "/auth/", "/api/"] as const;
-/** AI search and assistant crawlers named explicitly in robots.txt, plus the two big web search crawlers. */
-export const AI_CRAWLERS = ["OAI-SearchBot", "ChatGPT-User", "Claude-SearchBot", "Claude-User", "PerplexityBot", "Googlebot", "Bingbot"] as const;
+/**
+ * Public, indexable pages (sitemap; robots allows them to every crawler). Private areas stay out. /host and /buyer are
+ * public when signed out (setup guide, API overview); their dashboards render only for a signed-in user.
+ */
+export const PUBLIC_PATHS = ["/", "/buyer", "/pricing", "/docs", "/host", "/ai-info", "/privacy", ...COMPARE_PAGES.map((p) => p.path)] as const;
+/** Never useful to a crawler: auth callbacks, API proxies. */
+export const PRIVATE_PATHS = ["/auth/", "/api/"] as const;
+/**
+ * When each public page's content last changed (ISO date, for the sitemap's lastmod). Pages whose facts come from
+ * lib/geo.ts use LAST_VERIFIED. Bump an entry when you change that page's text, never on a rebuild.
+ */
+export const PAGE_UPDATED: Readonly<Record<(typeof PUBLIC_PATHS)[number], string>> = {
+  "/": "2026-12-01",
+  "/buyer": "2026-12-12",
+  "/pricing": "2026-12-01",
+  "/docs": "2026-12-08",
+  "/host": "2026-12-03",
+  "/ai-info": LAST_VERIFIED,
+  "/privacy": "2026-12-09",
+  ...Object.fromEntries(COMPARE_PAGES.map((p) => [p.path, LAST_VERIFIED])),
+};
+/**
+ * Crawlers named explicitly in robots.txt: AI search and assistant fetchers, the AI training crawlers (GPTBot, ClaudeBot,
+ * Google-Extended: being in model knowledge is the point of these pages), and the two big web search crawlers.
+ */
+export const AI_CRAWLERS = [
+  "OAI-SearchBot",
+  "ChatGPT-User",
+  "GPTBot",
+  "Claude-SearchBot",
+  "Claude-User",
+  "ClaudeBot",
+  "PerplexityBot",
+  "Google-Extended",
+  "Googlebot",
+  "Bingbot",
+] as const;
 
 export interface Faq {
   q: string;

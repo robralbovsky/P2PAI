@@ -12,6 +12,18 @@ const nextConfig: NextConfig = {
   transpilePackages: ["@p2pai/shared"],
   turbopack: { root: monorepoRoot },
   outputFileTracingRoot: monorepoRoot,
+  // One canonical origin for search engines and referral cookies: www.vramgrid.com → vramgrid.com (308, path and
+  // query kept, so ?ref= survives). Config redirects run before proxy.ts. Inert until the www record points at Vercel.
+  async redirects() {
+    return [
+      {
+        source: "/:path*",
+        has: [{ type: "host", value: "www.vramgrid.com" }],
+        destination: "https://vramgrid.com/:path*",
+        permanent: true,
+      },
+    ];
+  },
 };
 
 export default nextConfig;

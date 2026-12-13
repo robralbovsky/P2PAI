@@ -3,7 +3,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { STARTER_CREDIT_MICROCENTS, formatUsd } from "@p2pai/shared/pricing";
 import { MAX_AI_PROMPT_CHARS, parseAttribution } from "../../web/lib/attribution";
-import { AI_CRAWLERS, COMPARE_PAGES, PUBLIC_PATHS, faqJsonLd, jsonLdString, llmsTxt } from "../../web/lib/geo";
+import { AI_CRAWLERS, COMPARE_PAGES, PAGE_UPDATED, PRIVATE_PATHS, PUBLIC_PATHS, faqJsonLd, jsonLdString, llmsTxt } from "../../web/lib/geo";
 
 const form = (entries: Record<string, string>) => new Map(Object.entries(entries));
 
@@ -31,10 +31,18 @@ describe("llms.txt", () => {
 
 describe("crawler lists", () => {
   it("names every AI crawler the strategy requires and keeps comparisons public", () => {
-    for (const bot of ["OAI-SearchBot", "ChatGPT-User", "Claude-SearchBot", "Claude-User", "PerplexityBot", "Googlebot", "Bingbot"]) {
-      assert.ok((AI_CRAWLERS as readonly string[]).includes(bot), bot);
+    const bots = ["OAI-SearchBot", "ChatGPT-User", "GPTBot", "Claude-SearchBot", "Claude-User", "ClaudeBot", "PerplexityBot", "Google-Extended", "Googlebot", "Bingbot"];
+    for (const bot of bots) assert.ok((AI_CRAWLERS as readonly string[]).includes(bot), bot);
+    for (const p of [...COMPARE_PAGES.map((c) => c.path), "/ai-info", "/docs", "/buyer", "/privacy"]) assert.ok((PUBLIC_PATHS as readonly string[]).includes(p), p);
+  });
+
+  it("never disallows a public page, and dates every one with a real ISO day", () => {
+    for (const p of PUBLIC_PATHS) {
+      assert.ok(!PRIVATE_PATHS.some((private_) => p.startsWith(private_)), p);
+      const day = PAGE_UPDATED[p];
+      assert.match(day ?? "", /^\d{4}-\d{2}-\d{2}$/, p);
+      assert.equal(new Date(`${day}T00:00:00Z`).toISOString().slice(0, 10), day, p);
     }
-    for (const p of [...COMPARE_PAGES.map((c) => c.path), "/ai-info", "/docs"]) assert.ok((PUBLIC_PATHS as readonly string[]).includes(p), p);
   });
 });
 
