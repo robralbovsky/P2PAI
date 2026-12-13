@@ -1,6 +1,7 @@
 "use server";
 import { headers } from "next/headers";
 import { redirect } from "next/navigation";
+import { parseAttribution } from "@/lib/attribution";
 import { safeNextPath } from "@/lib/safe-next";
 import { createClient } from "@/lib/supabase/server";
 
@@ -34,9 +35,15 @@ export async function signUp(_: AuthState, form: FormData): Promise<AuthState> {
   if ("error" in c) return c;
   const supabase = await createClient();
   const origin = (await headers()).get("origin") ?? process.env.NEXT_PUBLIC_SITE_URL ?? "http://localhost:3000";
+  // Optional "How did you hear about us?" answers ride in the user metadata; 010_signup_attribution.sql's trigger
+  // stores them when the account is created, confirmed or not. Invalid or empty answers are simply left out.
+  const attribution = parseAttribution(form);
   const { data, error } = await supabase.auth.signUp({
     ...c,
-    options: { emailRedirectTo: `${origin}/auth/confirm?next=${encodeURIComponent(safeNext(form.get("next")))}` },
+    options: {
+      emailRedirectTo: `${origin}/auth/confirm?next=${encodeURIComponent(safeNext(form.get("next")))}`,
+      ...(attribution ? { data: { attribution } } : {}),
+    },
   });
   if (error) return { error: error.message };
   // With "Confirm email" turned off (recommended on the free tier) a session comes back immediately.

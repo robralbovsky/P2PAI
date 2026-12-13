@@ -1,6 +1,6 @@
-// Next.js 16 proxy (formerly middleware): refresh the Supabase session cookie on every request, keep signed-out users
-// out of the buyer dashboard, and carry ?ref= referral codes to the account (lib/referral.ts). /host is public:
-// signed-out visitors get the setup guide and security FAQ; the page itself only queries host data for a signed-in user.
+// Next.js 16 proxy (formerly middleware): refresh the Supabase session cookie on every request and carry ?ref= referral
+// codes to the account (lib/referral.ts). /host and /buyer are public: signed-out visitors get the setup guide or the API
+// overview; each page queries account data only for a signed-in user, under RLS.
 import { createServerClient } from "@supabase/ssr";
 import { NextResponse, type NextRequest } from "next/server";
 import { SUPABASE_CONFIGURED, SUPABASE_KEY, SUPABASE_URL } from "./lib/env";
@@ -32,13 +32,6 @@ export async function proxy(request: NextRequest) {
   const pendingRef = linkRef ?? parseReferralCode(request.cookies.get(REF_COOKIE)?.value);
   const attached = user && pendingRef ? await attachReferral(supabase, user.id, pendingRef) : false;
 
-  const path = request.nextUrl.pathname;
-  if (!user && path.startsWith("/buyer")) {
-    const url = request.nextUrl.clone();
-    url.pathname = "/login";
-    url.search = `?next=${encodeURIComponent(path)}`;
-    response = NextResponse.redirect(url);
-  }
   return attached ? forgetRef(request, response) : rememberRef(request, response, linkRef);
 }
 
@@ -76,8 +69,9 @@ function forgetRef(request: NextRequest, response: NextResponse) {
 
 export const config = {
   // No session needed (and no Set-Cookie, so the CDN can cache the public /api/grid and /api/founding-slots,
-  // and link-preview crawlers get social cards and icons without a Supabase round-trip): skip the proxy.
+  // and link-preview crawlers get social cards and icons without a Supabase round-trip): skip the proxy. Same for the
+  // crawler files (robots.txt, sitemap.xml, llms.txt), so the CDN can cache them.
   matcher: [
-    "/((?!_next/static|_next/image|favicon.ico|api/stripe/webhook|api/grid|api/founding-slots|(?:.*/)?(?:opengraph-image|twitter-image|apple-icon)|.*\\.(?:svg|png|jpg|jpeg|gif|webp)$).*)",
+    "/((?!_next/static|_next/image|favicon.ico|robots\\.txt|sitemap\\.xml|llms\\.txt|api/stripe/webhook|api/grid|api/founding-slots|(?:.*/)?(?:opengraph-image|twitter-image|apple-icon)|.*\\.(?:svg|png|jpg|jpeg|gif|webp)$).*)",
   ],
 };

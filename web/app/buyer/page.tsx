@@ -1,23 +1,43 @@
-// Buyer API Key Dashboard: credit balance + Stripe credit packs, keys, network models, recent requests
-// and spend, curl playground.
+// /buyer. Signed out: the public API overview for developers (buyer-info.tsx): value, quickstart, pricing, FAQ, so
+// referral links and search results land on something useful before sign-up. Signed in: the API Key Dashboard (credit
+// balance + Stripe credit packs, keys, network models, recent requests and spend, curl playground).
+import type { Metadata } from "next";
 import { STARTER_CREDIT_MICROCENTS, formatUsd } from "@p2pai/shared/pricing";
 import Link from "next/link";
 import { AutoRefresh, SnippetTabs } from "@/components/client";
 import { RateLine } from "@/components/model-rate";
 import { Badge, Card, Empty, Notice, SectionTitle, Stat, fmtInt, td, th, timeAgo } from "@/components/ui";
-import { ORCHESTRATOR_URL } from "@/lib/env";
+import { ORCHESTRATOR_URL, PUBLIC_API_URL, SITE_URL } from "@/lib/env";
 import { modelRates } from "@/lib/model-rates";
 import { getModels } from "@/lib/orchestrator";
 import { curlUnix, curlWindowsCmd, nodeSdk, pythonSdk } from "@/lib/snippets";
 import { availablePacks } from "@/lib/stripe";
-import { requireUser } from "@/lib/supabase/server";
+import { createClient, currentUser } from "@/lib/supabase/server";
 import { BuyCreditsPanel } from "./buy-credits-panel";
+import { BUYER_DESCRIPTION, BUYER_TITLE, PublicBuyerPage } from "./buyer-info";
 import { CreateKeyPanel } from "./create-key-panel";
 import { KeyLimitForm } from "./key-limit-form";
 import { RevokeKeyForm } from "./revoke-key-form";
 
 export const dynamic = "force-dynamic";
-export const metadata = { title: "API dashboard · VRAMGrid" };
+// The signed-in dashboard shares this URL; crawlers and link previews only ever see the public overview.
+export const metadata: Metadata = {
+  title: `${BUYER_TITLE} · VRAMGrid`,
+  description: BUYER_DESCRIPTION,
+  alternates: { canonical: "/buyer" },
+  openGraph: { type: "website", siteName: "VRAMGrid", locale: "en_US", url: "/buyer", title: BUYER_TITLE, description: BUYER_DESCRIPTION },
+  twitter: { card: "summary_large_image", title: BUYER_TITLE, description: BUYER_DESCRIPTION },
+};
+
+type SearchParams = Promise<{ checkout?: string | string[] }>;
+
+export default async function BuyerPage({ searchParams }: { searchParams: SearchParams }) {
+  // Only the overview is public: account data is queried for a signed-in user only, and under RLS.
+  const user = await currentUser();
+  if (user) return <BuyerDashboard searchParams={searchParams} />;
+  const models = await getModels();
+  return <PublicBuyerPage apiUrl={PUBLIC_API_URL} siteUrl={SITE_URL.origin} rates={models ? modelRates(models) : null} packs={availablePacks()} />;
+}
 
 interface KeyRow {
   id: string;
@@ -44,8 +64,8 @@ interface RequestRow {
 
 const statusTone = (s: string) => (s === "completed" ? "green" : s === "running" ? "amber" : s === "client_closed" ? "zinc" : "red");
 
-export default async function BuyerDashboard({ searchParams }: { searchParams: Promise<{ checkout?: string | string[] }> }) {
-  const { supabase } = await requireUser("/buyer");
+async function BuyerDashboard({ searchParams }: { searchParams: SearchParams }) {
+  const supabase = await createClient();
   const checkout = (await searchParams).checkout;
   const [balanceRes, keysRes, recentRes, monthRes, models] = await Promise.all([
     supabase.from("credit_balances").select("balance_microcents").maybeSingle(),

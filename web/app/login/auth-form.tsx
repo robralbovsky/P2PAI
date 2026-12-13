@@ -1,6 +1,7 @@
 "use client";
 import { useActionState } from "react";
 import { SubmitButton } from "@/components/client";
+import { HearAboutFields } from "@/components/hear-about-fields";
 import { Notice } from "@/components/ui";
 import { type AuthState, signIn, signUp } from "../auth/actions";
 
@@ -28,6 +29,7 @@ export function AuthForm({ next, mode }: { next: string; mode: "signin" | "signu
           placeholder="At least 8 characters"
         />
       </label>
+      {mode === "signup" ? <HearAboutFields /> : null}
       {state.error ? <Notice tone="red">{state.error}</Notice> : null}
       {state.message ? <Notice tone="green">{state.message}</Notice> : null}
       <div className="pt-1 [&>button]:w-full">

@@ -34,9 +34,9 @@ Read it before changing anything; update it when a decision changes.
 |-----------------|----------------------------------------------------------------------------|
 | `orchestrator/` | HTTP + WebSocket server. OpenAI-compatible API, host registry, routing, failover, verification benchmarks, token ledger, service metrics and the OpenRouter provider feed. |
 | `host-agent/`   | CLI run by hosts. Detects hardware, connects **outbound** over WebSocket (no open ports, NAT-safe), reports idle status, runs inference (and tool calling, never executing tools) against a local backend. `doctor` subcommand (`src/doctor.ts`): read-only pre-flight check with fixes per failure. |
-| `web/`          | Next.js 16 + Tailwind 4 + Supabase Auth. Landing, Host dashboard, Buyer dashboard. Reads/writes Supabase directly under RLS. The service-role key is used only by the Stripe webhook (`lib/supabase/admin.ts`). |
+| `web/`          | Next.js 16 + Tailwind 4 + Supabase Auth. Landing, Host dashboard, Buyer dashboard (both public guides when signed out). Reads/writes Supabase directly under RLS. The service-role key is used only by the Stripe webhook (`lib/supabase/admin.ts`). |
 | `shared/`       | Wire protocol (zod), key/token generation + hashing (`@p2pai/shared/keys`, server-only), pricing (`@p2pai/shared/pricing`), published API limits (`@p2pai/shared/limits`: orchestrator defaults and the numbers the web quotes). One source of truth for every workspace. |
-| `supabase/migrations/` | Postgres schema + RLS, numbered and idempotent (`001_init.sql`, `002_stripe_credits.sql`, `003_starter_credits.sql`, `004_credit_spending.sql`, `005_host_earnings.sql`, `006_trusted_hosts_and_batches.sql`, `007_key_spend_limits.sql`, `008_api_hardening.sql`, `009_referral_attribution.sql`), pasted into the Supabase SQL editor in order; the orchestrator never runs DDL. Tests apply every file. |
+| `supabase/migrations/` | Postgres schema + RLS, numbered and idempotent (`001_init.sql`, `002_stripe_credits.sql`, `003_starter_credits.sql`, `004_credit_spending.sql`, `005_host_earnings.sql`, `006_trusted_hosts_and_batches.sql`, `007_key_spend_limits.sql`, `008_api_hardening.sql`, `009_referral_attribution.sql`, `010_signup_attribution.sql`), pasted into the Supabase SQL editor in order; the orchestrator never runs DDL. Tests apply every file. |
 
 ### Key decisions (and why)
 1. **TypeScript everywhere (Node ≥ 22.13).** One language, one toolchain, shared protocol types.
@@ -114,7 +114,10 @@ Read it before changing anything; update it when a decision changes.
     statement is checked against what the web app, orchestrator, agent and migrations collect and keep. Update it whenever that changes.
     Live network status (landing strip, `/host` pill, `components/grid-status.tsx`) comes from `/api/grid`, a CDN-cached (15 s)
     proxy of `/health` (`nodesOnline`, `nodesVerified`, `nodesAvailable`, `models`), re-validated in the browser (`web/lib/grid.ts`).
-    Orchestrator down → "status unavailable" with no counts, never "0 nodes". Public `/api/*` proxies skip `proxy.ts` (no Set-Cookie); pages pass through it (session refresh, `/buyer` guard, `?ref=` capture, decision 20).
+    Orchestrator down → "status unavailable" with no counts, never "0 nodes". Public `/api/*` proxies skip `proxy.ts` (no Set-Cookie); pages pass through it (session refresh, `?ref=` capture, decision 20).
+    `/buyer` is public the same way: signed out it is the API overview for developers (`web/app/buyer/buyer-info.tsx`: quickstart,
+    rate card, credit packs Stripe can sell, live models, FAQ with `FAQPage` + `Service` JSON-LD; every number from `@p2pai/shared` or
+    `lib/credit-packs.ts`, every answer checked against the code and `/privacy`); signed in it is the API dashboard.
 
 14. **Credits only go up through one function.** Stripe Checkout (`web/app/api/stripe/*`): the checkout route takes
     the user from the Supabase session and the Price from env (`STRIPE_PRICE_<pack>`: 5, 10, 25, 50, 100; a pack is offered only if its env var is set; the client sends only a pack id).
@@ -255,6 +258,18 @@ Read it before changing anything; update it when a decision changes.
       endpoint that doesn't decline it, even one listing only text input (we refuse media with a 400). `sources` is not allowed on
       the text input, and OpenRouter ignores it on audio. `P2P_OPENROUTER_MODELS` picks the
       models offered and adds slug, Hugging Face id, name, context and output limits. Standard route only.
+
+23. **AI search visibility (GEO) pages state only checked facts** (`web/lib/geo.ts`, `LAST_VERIFIED`). `/ai-info` (fact sheet for
+    assistants), `/compare/*` (three comparison pages, each with a `FAQPage` JSON-LD built from the same strings it shows) and
+    `/llms.txt` (route handler, live model list with a fallback) take prices and limits from `@p2pai/shared`, and tool-calling
+    availability from the live catalog. Competitor claims stay general; re-check every claim and bump `LAST_VERIFIED` when the
+    product changes. `app/robots.ts` names the AI crawlers explicitly (search, assistant and training crawlers); `app/sitemap.ts` lists `PUBLIC_PATHS`
+    with `PAGE_UPDATED` as lastmod (bump a page's date when its text changes, never per build); `next.config.ts` 308-redirects
+    www.vramgrid.com to the apex, query kept so `?ref=` survives; the proxy skips
+    robots.txt / sitemap.xml / llms.txt. The global footer links all of them.
+    Signup asks an optional "How did you hear about VRAMGrid?" (`components/hear-about-fields.tsx`, `lib/attribution.ts`); answers
+    ride in the signup's user metadata and an `auth.users` trigger copies them to `signup_attribution` (`010`, operator-only, never
+    blocks a signup; the SQL lists must match `lib/attribution.ts`, tested in `rls.test.ts`).
 
 ### Request lifecycle
 1. Buyer sends `POST /v1/chat/completions` with `Authorization: Bearer <api key>` (stored as SHA-256). A `:trusted`
