@@ -7,12 +7,15 @@ import {
   DEFAULT_BATCH_MAX_REQUESTS,
   DEFAULT_BATCH_MAX_STORAGE_BYTES,
   DEFAULT_BATCH_RETENTION_MS,
+  DEFAULT_FAILOVER_WAIT_MS,
   DEFAULT_MAX_CONCURRENT_PER_USER,
+  DEFAULT_QUEUE_TIMEOUT_MS,
   DEFAULT_RATE_LIMIT_RPM,
   DEFAULT_TOOL_CALL_TIMEOUT_MS,
 } from "@p2pai/shared/limits";
 import { type ModelPriceOverrides, perMillionUsdToMicrocents } from "@p2pai/shared/pricing";
 import { parseCorsOrigins } from "./api/http-util";
+import { parseOpenRouterModels } from "./api/openrouter";
 
 const rootEnv = fileURLToPath(new URL("../../.env", import.meta.url));
 // Real env vars win over .env (loadEnvFile does not overwrite existing keys).
@@ -85,7 +88,10 @@ export const config = {
   maxAttempts: num("P2P_MAX_ATTEMPTS", 3),
   firstTokenTimeoutMs: num("P2P_FIRST_TOKEN_TIMEOUT_MS", 120_000),
   stallTimeoutMs: num("P2P_STALL_TIMEOUT_MS", 30_000),
-  queueTimeoutMs: num("P2P_QUEUE_TIMEOUT_MS", 30_000),
+  /** How long a new request waits for a free host before 429 no_capacity (default 0: at once, see shared/src/limits.ts). */
+  queueTimeoutMs: num("P2P_QUEUE_TIMEOUT_MS", DEFAULT_QUEUE_TIMEOUT_MS),
+  /** How long a failover attempt waits for another free host before the request fails (503 upstream_failed). */
+  failoverWaitMs: num("P2P_FAILOVER_WAIT_MS", DEFAULT_FAILOVER_WAIT_MS),
   /**
    * Requests that offer tools: first-token and stall timeouts are raised to at least this. Ollama sends a tool call
    * only when it is complete, so a host writing a long call (a whole file as an argument) streams nothing meanwhile.
@@ -125,6 +131,8 @@ export const config = {
   reserveCompletionTokens: num("P2P_RESERVE_COMPLETION_TOKENS", 4096),
   /** Per-model prices that override the size tiers (see parseModelPrices). */
   modelPrices: parseModelPrices(env("P2P_MODEL_PRICES")),
+  /** Models offered in the OpenRouter provider feed, with the ids OpenRouter needs (see parseOpenRouterModels). null = all served. */
+  openRouterModels: parseOpenRouterModels(env("P2P_OPENROUTER_MODELS")),
   /** Batch API: largest input file, how many batch requests run at once, how long files are kept. */
   batchMaxFileBytes: num("P2P_BATCH_MAX_FILE_BYTES", DEFAULT_BATCH_MAX_FILE_BYTES),
   batchMaxRequests: num("P2P_BATCH_MAX_REQUESTS", DEFAULT_BATCH_MAX_REQUESTS),

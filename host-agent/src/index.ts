@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { HostAgent, AGENT_VERSION } from "./agent";
 import { MockBackend } from "./backends/mock";
-import { OllamaBackend } from "./backends/ollama";
+import { OllamaBackend, cloudModelIds, cloudModelsRejected } from "./backends/ollama";
 import { OpenAiCompatBackend } from "./backends/openai-compat";
 import { type Backend, type ToolPolicy, applyToolPolicy } from "./backends/types";
 import { DEFAULT_MIN_TPS, runDoctor } from "./doctor";
@@ -41,8 +41,8 @@ Options:
   --backend <kind>         ollama | mlx | vllm | openai-compat | mock           [default ollama]
   --backend-url <url>      Backend base URL (ollama: http://127.0.0.1:11434, mlx/openai-compat: http://127.0.0.1:8080, vllm: http://127.0.0.1:8000)
   --backend-api-key <key>  Bearer key for an openai-compat backend (optional)
-  --models <a,b>           Only serve these model ids (default: all the backend has; Ollama :cloud
-                           proxy tags are skipped unless listed here)
+  --models <a,b>           Only serve these model ids (default: all the backend has). :cloud / -cloud
+                           tags run remotely, so they are never served and are rejected here
   --tools <auto|on|off>    Offer models for tool calling (coding agents need it)    [default auto]
                            auto: Ollama models whose /api/show lists "tools"; openai-compat servers: none.
                            on:   also openai-compat models (start the server with tool parsing, e.g.
@@ -100,12 +100,18 @@ if (values.help) {
 }
 
 const modelFilter = values.models ? values.models.split(",").map((s) => s.trim()).filter(Boolean) : null;
+// `doctor` reports the same problem as a failed check (with the rest of the report) instead of exiting here.
+const rejectedCloud = cloudModelIds(modelFilter);
+if (rejectedCloud.length && positionals[0] !== "doctor") {
+  console.error(cloudModelsRejected(rejectedCloud));
+  process.exit(2);
+}
 
 function makeBackend(kind: string): Backend {
   const url = values["backend-url"];
   switch (kind) {
     case "ollama":
-      return new OllamaBackend(url ?? process.env.OLLAMA_HOST?.replace(/^(?!https?:\/\/)/, "http://") ?? "http://127.0.0.1:11434", modelFilter);
+      return new OllamaBackend(url ?? process.env.OLLAMA_HOST?.replace(/^(?!https?:\/\/)/, "http://") ?? "http://127.0.0.1:11434");
     case "mlx":
     case "openai-compat":
       return new OpenAiCompatBackend(url ?? "http://127.0.0.1:8080", values["backend-api-key"]);

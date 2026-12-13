@@ -23,25 +23,39 @@ const Tags = z.object({ models: z.array(TagEntry) });
 /**
  * Ollama `:cloud` tags (e.g. `gpt-oss:120b-cloud`) are proxies: /api/tags lists them, but every request
  * is forwarded to ollama.com. They have no local weights (size 0), would fail or skew the bandwidth-based
- * verification, and are not this machine's hardware selling inference, so they are not discovered by default.
+ * verification, and are not this machine's hardware selling inference, so they are never advertised.
  */
 export function isOllamaCloudModel(m: Pick<OllamaTag, "name" | "size" | "remote_host" | "remote_model">): boolean {
   if (m.remote_host || m.remote_model) return true;
   if (m.size === 0) return true;
-  return /[:-]cloud(:latest)?$/i.test(m.name.trim());
+  return isCloudModelName(m.name);
 }
+
+/** A `:cloud` / `-cloud` tag name (any case, optionally followed by `:latest`), e.g. `glm-5.4:cloud`, `gpt-oss:120b-cloud`. */
+export function isCloudModelName(name: string): boolean {
+  return /[:-]cloud(:latest)?$/i.test(name.trim());
+}
+
+/** The ids in a --models list that name cloud proxies. Any backend: VRAMGrid sells local GPU capacity only. */
+export function cloudModelIds(ids: readonly string[] | null): string[] {
+  return (ids ?? []).filter(isCloudModelName);
+}
+
+export const cloudModelsRejected = (ids: readonly string[]) =>
+  `--models lists ${ids.join(", ")}: :cloud / -cloud models run remotely (Ollama Cloud), not on this machine's GPU. ` +
+  "VRAMGrid only hosts local GPU models, so they can't be served. Remove them from --models (ollama pull a local model instead).";
 
 const isChatModel = (m: OllamaTag) => !/embed/i.test(m.name) && m.details?.family !== "bert" && m.details?.family !== "nomic-bert";
 
 /**
- * Splits /api/tags into what the agent may advertise and the cloud proxies it skipped. `allow` is the
- * host's explicit --models list: tags named there are kept even when they are cloud proxies.
+ * Splits /api/tags into what the agent may advertise and the cloud proxies it skipped. Cloud proxies are
+ * skipped even when --models names them (the CLI and `doctor` reject that before getting here).
  */
-export function selectOllamaModels(tags: OllamaTag[], allow: readonly string[] | null): { local: OllamaTag[]; hiddenCloud: string[] } {
+export function selectOllamaModels(tags: OllamaTag[]): { local: OllamaTag[]; hiddenCloud: string[] } {
   const local: OllamaTag[] = [];
   const hiddenCloud: string[] = [];
   for (const m of tags.filter(isChatModel)) {
-    if (isOllamaCloudModel(m) && !allow?.includes(m.name)) hiddenCloud.push(m.name);
+    if (isOllamaCloudModel(m)) hiddenCloud.push(m.name);
     else local.push(m);
   }
   return { local, hiddenCloud };
@@ -49,7 +63,7 @@ export function selectOllamaModels(tags: OllamaTag[], allow: readonly string[] |
 
 export const OLLAMA_CLOUD_HINT =
   "Ollama :cloud tags run remotely on ollama.com, not on this machine, so the agent ignores them. " +
-  "Pull a local model (ollama pull llama3.2:3b), or name the cloud tag in --models to serve it anyway.";
+  "VRAMGrid only hosts local GPU models: pull one (ollama pull llama3.2:3b).";
 
 const ChatLine = z.object({
   message: z
@@ -98,11 +112,7 @@ export class OllamaBackend implements Backend {
   /** Cloud proxy tags skipped by the last listModels() call (for warnings and `doctor`). */
   hiddenCloudModels: string[] = [];
 
-  /** `allowModels` = the host's explicit --models list (null: discover every local model). */
-  constructor(
-    readonly url = "http://127.0.0.1:11434",
-    private readonly allowModels: readonly string[] | null = null,
-  ) {}
+  constructor(readonly url = "http://127.0.0.1:11434") {}
 
   /**
    * /api/show, cached by digest: MoE from model_info (expert_count), tool calling from `capabilities` (Ollama 0.6.4+;
@@ -132,7 +142,7 @@ export class OllamaBackend implements Backend {
     const res = await fetch(`${this.url}/api/tags`, { signal: AbortSignal.timeout(5000) });
     if (!res.ok) throw await httpError(res, "ollama /api/tags");
     const tags = Tags.parse(await res.json());
-    const { local, hiddenCloud } = selectOllamaModels(tags.models, this.allowModels);
+    const { local, hiddenCloud } = selectOllamaModels(tags.models);
     this.hiddenCloudModels = hiddenCloud;
     return Promise.all(
       local.map(async (m) => {

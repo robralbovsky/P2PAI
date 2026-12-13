@@ -51,7 +51,12 @@ function failed(error: DispatchError): CompletionResult {
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 const cfg = { ...config, rateLimitRpm: 0, nonStreamKeepaliveMs: 150 };
-const openai = new OpenAiApi(store, {} as Registry, dispatcher, cfg);
+/** Model ids the stub registry says some host serves (for the `:latest` alias); `trusted:` prefix = a vetted host. */
+const served = new Set<string>();
+const registry = {
+  hasModel: (m: string, f: { trustedOnly?: boolean } = {}) => served.has(f.trustedOnly ? `trusted:${m}` : m),
+} as unknown as Registry;
+const openai = new OpenAiApi(store, registry, dispatcher, cfg);
 const server = createHttpServer({
   registry: {} as Registry,
   openai,
@@ -101,6 +106,27 @@ describe("streaming responses always end cleanly", () => {
       assert.equal(db.finished.at(-1)!.status, "completed", "it still tried to save");
     } finally {
       db.finishFails = false;
+    }
+  });
+
+  it("sends SSE comment keep-alives while a host is silent (cold load, long prefill), then usage on the last chunk", async () => {
+    openai.keepaliveMs = 30;
+    run = async (_req, sink) => {
+      sink.onAssigned();
+      await sleep(120);
+      sink.onDelta("late");
+      return completed("late");
+    };
+    try {
+      const text = await (await chat({ stream: true })).text();
+      const firstContent = text.indexOf('"content":"late"');
+      const keepalive = text.indexOf(": keepalive\n\n");
+      assert.ok(keepalive > 0 && keepalive < firstContent, "keep-alive before the first token");
+      const events = sseEvents(text);
+      assert.equal(events.at(-1), "[DONE]");
+      assert.deepEqual(JSON.parse(events.at(-2)!).usage, { prompt_tokens: 3, completion_tokens: 2, total_tokens: 5 });
+    } finally {
+      openai.keepaliveMs = 15_000;
     }
   });
 
@@ -163,11 +189,11 @@ describe("non-streaming keepalive", () => {
   it("sends an error that happens after the commit as an OpenAI error body (status already 200)", async () => {
     run = async () => {
       await sleep(400);
-      return failed({ httpStatus: 503, type: "server_error", code: "no_capacity", message: "No host is currently available for 'm'. Retry shortly.", retryAfterSec: 5 });
+      return failed({ httpStatus: 503, type: "server_error", code: "upstream_failed", message: "All hosts failed (host disconnected). Retry shortly.", retryAfterSec: 5 });
     };
     const res = await chat({});
     assert.equal(res.status, 200);
-    assert.equal(JSON.parse(await res.text()).error.code, "no_capacity");
+    assert.equal(JSON.parse(await res.text()).error.code, "upstream_failed");
   });
 
   it("does not commit a fast request: errors keep their real status", async () => {
@@ -179,9 +205,10 @@ describe("non-streaming keepalive", () => {
 });
 
 describe("Retry-After", () => {
-  it("is sent with 503 no capacity and with the per-account concurrency 429", async () => {
+  it("is sent with the 429 for a busy grid, the 503 after failover gives up, and the per-account concurrency 429", async () => {
     for (const [error, expected] of [
-      [{ httpStatus: 503, type: "server_error", code: "no_capacity", message: "No host.", retryAfterSec: 5 }, "5"],
+      [{ httpStatus: 429, type: "requests", code: "no_capacity", message: "Every host is busy.", retryAfterSec: 5 }, "5"],
+      [{ httpStatus: 503, type: "server_error", code: "upstream_failed", message: "All hosts failed.", retryAfterSec: 5 }, "5"],
       [{ httpStatus: 429, type: "requests", code: "rate_limit_exceeded", message: "Too many requests running at once.", retryAfterSec: 2 }, "2"],
     ] as const) {
       run = async () => failed(error);
@@ -195,7 +222,7 @@ describe("Retry-After", () => {
   });
 
   it("is sent with the per-key rate limit 429, readable by browsers", async () => {
-    const limited = new OpenAiApi(store, {} as Registry, dispatcher, { ...cfg, rateLimitRpm: 1 });
+    const limited = new OpenAiApi(store, registry, dispatcher, { ...cfg, rateLimitRpm: 1 });
     limited.checkRate("k");
     assert.throws(
       () => limited.checkRate("k"),
@@ -256,5 +283,102 @@ describe("request validation", () => {
     const res = await chat({ logprobs: true });
     assert.equal(res.status, 400);
     assert.deepEqual(((await res.json()) as any).error, { message: "logprobs is not supported yet", type: "invalid_request_error", param: "logprobs", code: "unsupported_feature" });
+  });
+});
+
+describe("tagless model names resolve to :latest", () => {
+  /** Send a request for `model`; returns the model the dispatcher was given and the one the buyer was shown. */
+  async function routed(model: string, stream = false) {
+    let dispatched = "";
+    run = async (req, sink) => {
+      dispatched = req.model;
+      sink.onAssigned();
+      sink.onDelta("ok");
+      return completed("ok");
+    };
+    const res = await chat({ model, stream });
+    assert.equal(res.status, 200);
+    const text = await res.text();
+    const shown = stream ? (JSON.parse(sseEvents(text)[0]!) as { model: string }).model : (JSON.parse(text) as { model: string }).model;
+    return { dispatched, shown };
+  }
+
+  it("routes, bills and answers flint-1.1 as flint-1.1:latest when only the tagged model is served", async () => {
+    served.clear();
+    served.add("flint-1.1:latest");
+    assert.deepEqual(await routed("flint-1.1"), { dispatched: "flint-1.1:latest", shown: "flint-1.1:latest" });
+    assert.deepEqual(await routed("flint-1.1", true), { dispatched: "flint-1.1:latest", shown: "flint-1.1:latest" });
+  });
+
+  it("keeps an exact match, an explicit tag, and an unknown name as sent", async () => {
+    served.clear();
+    served.add("foo").add("foo:latest").add("qwen3.5:latest");
+    assert.deepEqual(await routed("foo"), { dispatched: "foo", shown: "foo" });
+    assert.deepEqual(await routed("qwen3.5:4b"), { dispatched: "qwen3.5:4b", shown: "qwen3.5:4b" });
+    assert.deepEqual(await routed("nobody-serves-this"), { dispatched: "nobody-serves-this", shown: "nobody-serves-this" });
+  });
+
+  it("resolves on the :trusted route against vetted hosts only", async () => {
+    served.clear();
+    served.add("flint-1.1:latest").add("trusted:flint-1.1:latest");
+    let trusted: boolean | undefined;
+    run = async (req, sink) => {
+      trusted = req.trusted;
+      sink.onAssigned();
+      return completed("ok");
+    };
+    const res = await chat({ model: "flint-1.1:trusted" });
+    assert.equal(((await res.json()) as { model: string }).model, "flint-1.1:latest:trusted");
+    assert.equal(trusted, true);
+
+    served.delete("trusted:flint-1.1:latest");
+    assert.deepEqual(await routed("flint-1.1:trusted"), { dispatched: "flint-1.1", shown: "flint-1.1:trusted" }, "no vetted host: left as sent (404 from the dispatcher)");
+    served.clear();
+  });
+});
+
+describe("service metrics", () => {
+  type PublicView = { models: Array<{ id: string; windows: Record<string, { uptime: number | null; availability: number | null }> }> };
+  const metricsFor = (id: string) => openai.metrics.snapshot().models.find((m) => m.id === id)?.windows["5m"];
+
+  it("records served models: success with time to first token, 503s as failures, 429s apart", async () => {
+    served.clear();
+    served.add("metered-1");
+    run = async (_req, sink) => {
+      sink.onAssigned();
+      await sleep(30);
+      sink.onDelta("hi");
+      return completed("hi");
+    };
+    await (await chat({ model: "metered-1" })).text();
+    run = async () => failed({ httpStatus: 503, type: "server_error", code: "upstream_failed", message: "none", retryAfterSec: 5 });
+    await (await chat({ model: "metered-1" })).text();
+    run = async () => failed({ httpStatus: 429, type: "requests", code: "no_capacity", message: "busy", retryAfterSec: 5 });
+    await (await chat({ model: "metered-1" })).text();
+    const w = metricsFor("metered-1")!;
+    assert.equal(w.succeeded, 1);
+    assert.equal(w.failed, 1);
+    assert.equal(w.rateLimited, 1, "a busy grid is a 429: counted apart, not against uptime");
+    assert.equal(w.uptime, 0.5);
+    assert.ok(w.ttftMs && w.ttftMs.p50 >= 25, `ttft ${JSON.stringify(w.ttftMs)}`);
+    served.clear();
+  });
+
+  it("counts a 404 for a model it measured as a failure, but never starts a series for an unknown model id", async () => {
+    run = async () => failed({ httpStatus: 404, type: "invalid_request_error", code: "model_not_found", message: "gone" });
+    await (await chat({ model: "metered-1" })).text();
+    assert.equal(metricsFor("metered-1")!.failed, 2, "hosts went missing");
+    await (await chat({ model: "typo-model" })).text();
+    assert.equal(openai.metrics.tracks("typo-model"), false);
+  });
+
+  it("serves the public view on GET /network/metrics without request counts", async () => {
+    const res = await fetch(`${base}/network/metrics`);
+    assert.equal(res.status, 200);
+    assert.match(res.headers.get("cache-control") ?? "", /max-age=15/);
+    const body = (await res.json()) as PublicView;
+    const m = body.models.find((x) => x.id === "metered-1")!;
+    assert.equal(m.windows["5m"]!.uptime, null, "below the public minimum sample");
+    assert.doesNotMatch(JSON.stringify(body), /succeeded|"failed"/);
   });
 });

@@ -72,6 +72,7 @@ export default async function RootLayout({ children }: { children: React.ReactNo
             <FooterLinks
               title="Product"
               links={[
+                { href: "/buyer", label: "API for developers" },
                 { href: "/docs", label: "API docs" },
                 { href: "/pricing", label: "Pricing" },
                 { href: "/host", label: "Become a host" },
@@ -80,6 +81,12 @@ export default async function RootLayout({ children }: { children: React.ReactNo
               ]}
             />
             <FooterLinks title="Compare" links={COMPARE_PAGES.map((p) => ({ href: p.path, label: p.label }))} />
+          </div>
+          <div className="mx-auto flex max-w-6xl flex-wrap items-center gap-x-6 gap-y-2 border-t border-zinc-900 px-6 py-6 text-xs text-zinc-500">
+            <span>© {new Date().getFullYear()} VRAMGrid</span>
+            <Link href="/privacy" className="hover:text-zinc-300">
+              Privacy
+            </Link>
           </div>
         </footer>
       </body>

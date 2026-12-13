@@ -1,10 +1,12 @@
-// Ollama `:cloud` proxy tags are listed by /api/tags but run on ollama.com: never advertised unless the
-// host names them in --models.
+// Ollama `:cloud` proxy tags are listed by /api/tags but run on ollama.com: never advertised, and naming
+// one in --models is rejected (VRAMGrid only hosts local GPU models).
 import assert from "node:assert/strict";
 import { type Server, createServer } from "node:http";
 import type { AddressInfo } from "node:net";
+import { spawnSync } from "node:child_process";
 import { after, before, describe, it } from "node:test";
-import { OllamaBackend, isOllamaCloudModel, selectOllamaModels } from "../src/backends/ollama";
+import { fileURLToPath } from "node:url";
+import { OllamaBackend, cloudModelIds, cloudModelsRejected, isOllamaCloudModel, selectOllamaModels } from "../src/backends/ollama";
 
 describe("ollama: :cloud proxy detection", () => {
   it("flags remote_host, remote_model, size 0 and :cloud / -cloud names", () => {
@@ -20,16 +22,45 @@ describe("ollama: :cloud proxy detection", () => {
     assert.equal(isOllamaCloudModel({ name: "cloudy:7b", size: 4e9, remote_host: "", remote_model: null }), false);
   });
 
-  it("keeps cloud tags only when the --models allowlist names them", () => {
+  it("drops :cloud tags in any case and keeps local :latest / :9b / :12b tags", () => {
+    const tags = [
+      { name: "glm-5.4:cloud", size: 10 },
+      { name: "GLM-5.4:Cloud", size: 10 },
+      { name: "llama3.2:latest", size: 2e9 },
+      { name: "qwen3.5:9b", size: 6e9 },
+      { name: "gemma4:12b", size: 8e9 },
+    ];
+    const { local, hiddenCloud } = selectOllamaModels(tags);
+    assert.deepEqual(hiddenCloud, ["glm-5.4:cloud", "GLM-5.4:Cloud"]);
+    assert.deepEqual(local.map((m) => m.name), ["llama3.2:latest", "qwen3.5:9b", "gemma4:12b"]);
+  });
+
+  it("drops cloud proxies by name and by remote_host / size 0", () => {
     const tags = [
       { name: "llama3.2:3b", size: 2e9 },
       { name: "glm-4.6:cloud", size: 0 },
       { name: "gpt-oss:120b-cloud", size: 384, remote_host: "https://ollama.com:443" },
     ];
-    assert.deepEqual(selectOllamaModels(tags, null), { local: [tags[0]], hiddenCloud: ["glm-4.6:cloud", "gpt-oss:120b-cloud"] });
-    const opted = selectOllamaModels(tags, ["glm-4.6:cloud"]);
-    assert.deepEqual(opted.local.map((m) => m.name), ["llama3.2:3b", "glm-4.6:cloud"]);
-    assert.deepEqual(opted.hiddenCloud, ["gpt-oss:120b-cloud"]);
+    assert.deepEqual(selectOllamaModels(tags), { local: [tags[0]], hiddenCloud: ["glm-4.6:cloud", "gpt-oss:120b-cloud"] });
+  });
+});
+
+describe("--models: cloud tags are rejected", () => {
+  it("finds :cloud and -cloud ids in any case, and nothing else", () => {
+    assert.deepEqual(
+      cloudModelIds(["llama3.2:latest", "glm-5.4:cloud", "qwen3.5:9b", "GPT-OSS:120B-CLOUD", "gemma4:12b", "kimi-k2:Cloud:latest", "cloudy:7b"]),
+      ["glm-5.4:cloud", "GPT-OSS:120B-CLOUD", "kimi-k2:Cloud:latest"],
+    );
+    assert.deepEqual(cloudModelIds(["llama3.2:latest", "qwen3.5:9b", "gemma4:12b"]), []);
+    assert.deepEqual(cloudModelIds(null), []);
+  });
+
+  it("explains that only local GPU models are hosted", () => {
+    const msg = cloudModelsRejected(["glm-5.4:cloud"]);
+    assert.match(msg, /glm-5.4:cloud/);
+    assert.match(msg, /VRAMGrid only hosts local GPU models/);
+    assert.match(msg, /Remove them from --models/);
+    assert.match(msg, /^[ -~]+$/, "ASCII only, so it pastes into every shell");
   });
 });
 
@@ -62,9 +93,14 @@ describe("ollama: listModels", () => {
     assert.deepEqual(b.hiddenCloudModels, ["deepseek-v3.1:671b-cloud", "kimi-k2:cloud"]);
   });
 
-  it("serves explicitly requested :cloud tags", async () => {
-    const b = new OllamaBackend(url, ["kimi-k2:cloud", "deepseek-v3.1:671b-cloud"]);
-    assert.deepEqual((await b.listModels()).map((m) => m.id), ["qwen2.5:0.5b", "deepseek-v3.1:671b-cloud", "kimi-k2:cloud"]);
-    assert.deepEqual(b.hiddenCloudModels, []);
+  it("rejects a :cloud tag named in --models at CLI startup (exit 2, nothing enrolled)", () => {
+    const r = spawnSync(process.execPath, ["--import", "tsx", "src/index.ts", "--backend", "mock", "--models", "llama3.2:3b,glm-5.4:cloud", "--orchestrator", "ws://127.0.0.1:9"], {
+      cwd: fileURLToPath(new URL("..", import.meta.url)),
+      env: { ...process.env, P2P_SKIP_DOTENV: "1" },
+      encoding: "utf8",
+      timeout: 60_000,
+    });
+    assert.equal(r.status, 2, r.stderr);
+    assert.match(r.stderr, /glm-5.4:cloud.*VRAMGrid only hosts local GPU models/s);
   });
 });

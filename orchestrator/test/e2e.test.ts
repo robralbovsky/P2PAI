@@ -185,9 +185,10 @@ describe("p2pai end-to-end", () => {
       P2P_DEV_JOIN_TOKEN: JOIN,
       P2P_FIRST_TOKEN_TIMEOUT_MS: "10000",
       P2P_STALL_TIMEOUT_MS: "5000",
-      P2P_QUEUE_TIMEOUT_MS: "5000",
+      // New requests use the default: no wait, 429 when every host is busy. Failover waits up to 5 s for another host.
+      P2P_FAILOVER_WAIT_MS: "5000",
       P2P_MAX_CONCURRENT_PER_USER: "2",
-      // Above the 5 s queue timeout, so a quick 503 keeps its status; below the 10 s first-token timeout.
+      // Above the 5 s failover wait, so a quick 503 keeps its status; below the 10 s first-token timeout.
       P2P_NONSTREAM_KEEPALIVE_MS: "7000",
       P2P_BATCH_MAX_STORAGE_BYTES: "200000",
     });
@@ -519,6 +520,23 @@ describe("p2pai end-to-end", () => {
     assert.equal(nodes.find((n: any) => n.name === "node-a").online, false);
     const ledger = await admin("/admin/ledger");
     assert.ok(ledger.totals.completionTokens > 0);
+  });
+
+  it("measures what buyers got (operator view) and publishes the OpenRouter provider feed", async () => {
+    const snap = await admin("/admin/metrics");
+    const w = snap.models.find((m: any) => m.id === "mock-echo").windows["5m"];
+    assert.ok(w.succeeded >= 3, `succeeded ${w.succeeded}`);
+    assert.ok(w.uptime > 0 && w.uptime <= 1);
+    assert.ok(w.ttftMs.p50 > 0 && w.throughputTps.p50 > 0);
+    // Sampled once a minute (the first sample at boot, before any host verified), so it may not exist yet here.
+    assert.ok(w.availability === null || (w.availability >= 0 && w.availability <= 1));
+    assert.ok(!snap.models.some((m: any) => m.id === "nope:1b"), "the unknown model 404 above started no series");
+
+    const feed = await fetch(`${base}/network/openrouter/models`);
+    assert.equal(feed.status, 200);
+    const doc = ((await feed.json()) as any).data.find((d: any) => d.id === "mock-echo");
+    assert.equal(doc.schema_version, "2.4");
+    assert.match(doc.output_modalities[0].pricing[0].cost_usd, /^\d+(\.\d+)?$/);
   });
 
   it("debits the dev buyer's balance by exactly what its requests cost", async () => {

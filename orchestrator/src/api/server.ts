@@ -3,6 +3,7 @@ import { HOST_WS_PATH } from "@p2pai/shared";
 import type { Config } from "../config";
 import type { Store } from "../db/store";
 import { log } from "../log";
+import { publicMetrics } from "../metrics";
 import type { Registry } from "../nodes/registry";
 import type { AdminApi } from "./admin";
 import type { BatchApi } from "./batches";
@@ -87,6 +88,11 @@ export function createHttpServer(deps: HttpDeps): HttpServer {
         );
       }
       if (method === "GET" && url.pathname === "/v1/models") return openai.models(res);
+      // Public, like OpenRouter's own provider pages: rates only, no request counts (those are on /admin/metrics).
+      if (method === "GET" && url.pathname === "/network/metrics") {
+        return sendJson(res, 200, publicMetrics(openai.metrics.snapshot()), { "Cache-Control": "public, max-age=15" });
+      }
+      if (method === "GET" && url.pathname === "/network/openrouter/models") return openai.openRouterModels(res);
       if (method === "GET" && url.pathname === "/network/founding-hosts") {
         // Public: the count only. Who holds a slot and what they are owed is operator-only (scripts/).
         const slots = await foundingSlots().catch(() => null);

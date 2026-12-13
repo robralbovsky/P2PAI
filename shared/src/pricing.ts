@@ -54,11 +54,20 @@ export function tierFor(sizeBytes: number | null | undefined): PriceTier {
 export type ModelPriceOverrides = Readonly<Record<string, ModelPrice>>;
 
 /**
- * Price of a model on the normal route. An override wins (set one for rare community fine-tunes that no
- * data center serves, where there is no market price to undercut); otherwise the size tier of its weights.
+ * Built-in per-model prices (µ¢ per token == cents per 1M tokens), shipped with the code so every deploy
+ * agrees without env changes. P2P_MODEL_PRICES still wins over these; unlisted models are priced by size tier.
+ */
+export const MODEL_PRICES: ModelPriceOverrides = {
+  "qwen3.5:9b": { promptMicrocentsPerToken: 4, completionMicrocentsPerToken: 12 }, // $0.04 / $0.12 per 1M
+  "gemma4:12b": { promptMicrocentsPerToken: 5, completionMicrocentsPerToken: 15 }, // $0.05 / $0.15 per 1M
+};
+
+/**
+ * Price of a model on the normal route. An operator override wins (set one for rare community fine-tunes that no
+ * data center serves, where there is no market price to undercut), then MODEL_PRICES, then the size tier of its weights.
  */
 export function modelPrice(model: string, sizeBytes: number | null | undefined, overrides: ModelPriceOverrides = {}): ModelPrice {
-  const o = Object.hasOwn(overrides, model) ? overrides[model] : undefined;
+  const o = Object.hasOwn(overrides, model) ? overrides[model] : Object.hasOwn(MODEL_PRICES, model) ? MODEL_PRICES[model] : undefined;
   if (o) return { promptMicrocentsPerToken: o.promptMicrocentsPerToken, completionMicrocentsPerToken: o.completionMicrocentsPerToken };
   const t = tierFor(sizeBytes);
   return { promptMicrocentsPerToken: t.promptMicrocentsPerToken, completionMicrocentsPerToken: t.completionMicrocentsPerToken };

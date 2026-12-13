@@ -109,6 +109,12 @@ describe("pricing", () => {
     assert.deepEqual(modelPrice("llama3.2:3b", 2e9, overrides), { promptMicrocentsPerToken: 2, completionMicrocentsPerToken: 6 });
     assert.deepEqual(modelPrice("toString", 2e9, overrides), { promptMicrocentsPerToken: 2, completionMicrocentsPerToken: 6 }, "no prototype keys");
   });
+  it("prices built-in models from MODEL_PRICES, unless an operator override says otherwise", () => {
+    assert.deepEqual(modelPrice("qwen3.5:9b", 6e9), { promptMicrocentsPerToken: 4, completionMicrocentsPerToken: 12 }, "$0.04 / $0.12 per 1M");
+    assert.deepEqual(modelPrice("gemma4:12b", 8e9), { promptMicrocentsPerToken: 5, completionMicrocentsPerToken: 15 }, "$0.05 / $0.15 per 1M");
+    const overrides = { "gemma4:12b": { promptMicrocentsPerToken: 9, completionMicrocentsPerToken: 27 } };
+    assert.deepEqual(modelPrice("gemma4:12b", 8e9, overrides), { promptMicrocentsPerToken: 9, completionMicrocentsPerToken: 27 });
+  });
   it("trusted route: 2x price, host keeps 70%; batch route: half price; both stay integral", () => {
     const small = modelPrice("m", 2e9);
     const trusted = routePrice(small, { trusted: true, batch: false });

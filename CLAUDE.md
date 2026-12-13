@@ -32,7 +32,7 @@ Read it before changing anything; update it when a decision changes.
 ### Components
 | Folder          | What it is                                                                 |
 |-----------------|----------------------------------------------------------------------------|
-| `orchestrator/` | HTTP + WebSocket server. OpenAI-compatible API, host registry, routing, failover, verification benchmarks, token ledger. |
+| `orchestrator/` | HTTP + WebSocket server. OpenAI-compatible API, host registry, routing, failover, verification benchmarks, token ledger, service metrics and the OpenRouter provider feed. |
 | `host-agent/`   | CLI run by hosts. Detects hardware, connects **outbound** over WebSocket (no open ports, NAT-safe), reports idle status, runs inference (and tool calling, never executing tools) against a local backend. `doctor` subcommand (`src/doctor.ts`): read-only pre-flight check with fixes per failure. |
 | `web/`          | Next.js 16 + Tailwind 4 + Supabase Auth. Landing, Host dashboard, Buyer dashboard. Reads/writes Supabase directly under RLS. The service-role key is used only by the Stripe webhook (`lib/supabase/admin.ts`). |
 | `shared/`       | Wire protocol (zod), key/token generation + hashing (`@p2pai/shared/keys`, server-only), pricing (`@p2pai/shared/pricing`), published API limits (`@p2pai/shared/limits`: orchestrator defaults and the numbers the web quotes). One source of truth for every workspace. |
@@ -48,8 +48,10 @@ Read it before changing anything; update it when a decision changes.
    `PostgresStore` (`pg`, Supabase Session pooler) when `DATABASE_URL` is set (`db/index.ts`). Both must
    pass the same contract suite (`test/store.test.ts`); the Postgres run uses PGlite (real Postgres in
    WASM) with the actual migration applied, so no Supabase or Docker is needed for tests.
-4. **Backends are plugins** (`host-agent/src/backends/*`): `ollama` (its `:cloud` proxy tags, which run on ollama.com, are
-   skipped unless named in `--models`; `doctor` benchmarks the smallest model with size > 0), `openai-compat`
+4. **Backends are plugins** (`host-agent/src/backends/*`): `ollama` (its `:cloud` / `-cloud` proxy tags run on ollama.com, so
+   they are never advertised: `/api/tags` entries with that name, `remote_host`/`remote_model` or size 0 are dropped, the agent drops
+   cloud-named ids from every backend, and a cloud tag in `--models` exits 2 at startup and fails `doctor`'s backend check: VRAMGrid
+   sells local GPU capacity only; `doctor` benchmarks the smallest model with size > 0), `openai-compat`
    (mlx_lm.server, LM Studio, llama.cpp server, vLLM; `--backend vllm` = openai-compat on :8000), `mock` (tests/CI).
    Adding CUDA hosts = no protocol change. Each backend says per model whether it does tool calling (`ModelInfo.tools`,
    decision 21); `--tools auto|on|off` decides what the agent offers.
@@ -108,6 +110,8 @@ Read it before changing anything; update it when a decision changes.
     Scheduler on Windows) are per-shell, carry no join token (they reuse the saved identity) and never auto-restart.
     `/host` is public: signed out it is the setup guide + security FAQ (`web/app/host/host-info.tsx`, every claim checked
     against the agent's code: update it when the agent or protocol changes); signed in it is the host dashboard.
+    `/privacy` (`web/app/privacy/page.tsx`, linked from the footer) is the privacy and data policy OpenRouter requires: every
+    statement is checked against what the web app, orchestrator, agent and migrations collect and keep. Update it whenever that changes.
     Live network status (landing strip, `/host` pill, `components/grid-status.tsx`) comes from `/api/grid`, a CDN-cached (15 s)
     proxy of `/health` (`nodesOnline`, `nodesVerified`, `nodesAvailable`, `models`), re-validated in the browser (`web/lib/grid.ts`).
     Orchestrator down → "status unavailable" with no counts, never "0 nodes". Public `/api/*` proxies skip `proxy.ts` (no Set-Cookie); pages pass through it (session refresh, `/buyer` guard, `?ref=` capture, decision 20).
@@ -141,7 +145,8 @@ Read it before changing anything; update it when a decision changes.
     `spent_microcents` in the same statement. Reservations are in memory (one orchestrator process).
 
 16. **Revenue levers live in `shared/src/pricing.ts`, priced in one place (`modelPrice` → `routePrice` → `priceAttempt`).**
-    - Per-model prices: `P2P_MODEL_PRICES` (USD per 1M, parsed in `config.ts`) overrides the size tier for that model id.
+    - Per-model prices: `P2P_MODEL_PRICES` (USD per 1M, parsed in `config.ts`) wins, then the built-in `MODEL_PRICES`
+      (`qwen3.5:9b` $0.04/$0.12, `gemma4:12b` $0.05/$0.15), then the size tier for that model id.
       `/v1/models` shows each model's price in OpenRouter's `pricing` format (USD per token strings, the most any host charges).
       The web never recomputes a model's price: public `/pricing` (rate card from `PRICE_TIERS`) and the `/buyer` model list parse
       those strings back to µ¢ (`web/lib/model-rates.ts`, `usdPerTokenStringToMicrocents`, `tierForPrice`; a price matching no tier
@@ -231,7 +236,27 @@ Read it before changing anything; update it when a decision changes.
       is no text. Requests offering tools get `P2P_TOOL_CALL_TIMEOUT_MS` (180 s) as first-token and stall timeout at least, because
       Ollama sends a call only when it is complete.
 
-22. **AI search visibility (GEO) pages state only checked facts** (`web/lib/geo.ts`, `LAST_VERIFIED`). `/ai-info` (fact sheet for
+22. **Service metrics mirror OpenRouter's scoring, in memory** (`orchestrator/src/metrics.ts`, `api/openrouter.ts`).
+    - `OpenAiApi` records each interactive request it finishes (`ServiceMetrics.record`, after the response is written) under
+      the model id buyers see (`:trusted` separate). Only models served when the request arrived, or already tracked, are
+      recorded, so a typo'd id never starts a series and a 404 for a tracked model is a failure (hosts went missing).
+      Rules (`classifyOutcome`): uptime = success / (success + failure); 5xx and 404 fail; other 4xx are buyer errors and 429 is
+      counted apart (a busy grid is a 429, so it never lowers uptime). OpenRouter also counts 401/402 and every 5xx against a provider.
+      Latency = arrival → first text or tool delta; throughput = completion tokens / whole request time; availability = share of
+      minutes with a verified host (`startAvailabilitySampler`, 60 s, unref'd, stopped on shutdown). Batch lines are not measured.
+    - One-minute buckets kept 24 h, log-scale histograms (bins 10% wide, percentiles within ~5%), at most
+      `MAX_TRACKED_MODELS` (50): traffic evicts the least recently active model, availability samples never evict. Lost on restart.
+    - `GET /network/metrics` (public, 15 s cache) shows rates only, null below `PUBLIC_MIN_REQUESTS` (20) per window: request
+      volume stays private. `GET /admin/metrics` has the full snapshot with counts.
+    - `GET /network/openrouter/models` is OpenRouter's provider feed (`schema_version` 2.4, `{ data: [...] }`). Its root rejects
+      unknown keys, so it is a separate route, never `/v1/models`. Same price as `/v1/models`; `quantization` only when every host's
+      label maps to the same OpenRouter value; tool parameters while a host serves tools (OpenRouter enables tools only after its
+      own capability tests). Image, file and video inputs are declared with empty `sources`, because OpenRouter routes media to any
+      endpoint that doesn't decline it, even one listing only text input (we refuse media with a 400). `sources` is not allowed on
+      the text input, and OpenRouter ignores it on audio. `P2P_OPENROUTER_MODELS` picks the
+      models offered and adds slug, Hugging Face id, name, context and output limits. Standard route only.
+
+23. **AI search visibility (GEO) pages state only checked facts** (`web/lib/geo.ts`, `LAST_VERIFIED`). `/ai-info` (fact sheet for
     assistants), `/compare/*` (three comparison pages, each with a `FAQPage` JSON-LD built from the same strings it shows) and
     `/llms.txt` (route handler, live model list with a fallback) take prices and limits from `@p2pai/shared`, and tool-calling
     availability from the live catalog. Competitor claims stay general; re-check every claim and bump `LAST_VERIFIED` when the
@@ -243,10 +268,18 @@ Read it before changing anything; update it when a decision changes.
 
 ### Request lifecycle
 1. Buyer sends `POST /v1/chat/completions` with `Authorization: Bearer <api key>` (stored as SHA-256). A `:trusted`
-   suffix restricts routing to vetted nodes. Model no verified host serves → 404; balance ≤ 0 → 402 `insufficient_quota`.
+   suffix restricts routing to vetted nodes. An untagged model nobody serves resolves to `<model>:latest` if a host on that route
+   serves it (`nodes/model-alias.ts`, in `OpenAiApi.resolveRoute`; exact match wins, tagged names never change); routing, queueing,
+   the `infer` frame, pricing, the `requests` row and the response all use the resolved id. Model no verified host serves → 404;
+   balance ≤ 0 → 402 `insufficient_quota`.
 2. Router picks a node: online, authenticated, verified, idle, not in cooldown/quarantine, has the
    model (and offers tools for it, if the request has tools or tool turns), has a free slot → least active jobs, then highest
-   measured tok/s. If all are busy, waits up to `P2P_QUEUE_TIMEOUT_MS`.
+   measured tok/s. If all are busy, a new request gets 429 `no_capacity` (type `requests`, `Retry-After`) at once:
+   `P2P_QUEUE_TIMEOUT_MS` defaults to 0 because OpenRouter counts every 5xx against uptime and asks providers for an early 429
+   instead of queueing (it then tries another provider). A failover attempt waits up to `P2P_FAILOVER_WAIT_MS` (15 s) for another
+   host, since the buyer already has part of the answer, then 503 `upstream_failed`. Batch work never waits.
+   A free slot wakes every waiting request and is not reserved: the dispatcher re-checks it (`Registry.canTake`) with no `await`
+   before the job starts, and a request that lost it waits again for the rest of its time, with the host still eligible.
 3. `infer` frame goes to the node; `chunk` frames (text, tool-call deltas) stream back and are forwarded as SSE.
 4. First-token timeout (cold model load) and inter-token stall timeout guard every attempt.
 5. On disconnect/error/stall: cancel, exclude that node, retry on another with continuation
@@ -307,7 +340,7 @@ from `.env` are seeded as secrets of the user `local-dev`.
   host error text never reaches buyers, tool calls streamed and not, tool routing, no failover mid tool call). Mock triggers
   (`--mock-stall-trigger`, `--mock-error-trigger`, `--mock-reject-trigger`) simulate bad hosts, `--mock-tool-trigger` makes the mock
   call the offered tools and `--mock-model` changes its model id; `test/openai-api.test.ts` and `test/tools.test.ts` cover the HTTP
-  layer with a stub dispatcher.
+  layer with a stub dispatcher; `test/queue.test.ts` covers waiting for a busy host (real dispatcher and registry, fake socket).
 - `doctor` must stay read-only: no `hello` frame, no identity writes, only `127.0.0.1` port probes. Its output is ASCII with
   each command on its own line (pastes into bash, zsh, PowerShell 5.1, cmd); keep `/host` step 3 and its FAQ entry in sync.
 - Run `npm run typecheck && npm test` before considering a change done.
@@ -334,7 +367,8 @@ from `.env` are seeded as secrets of the user `local-dev`.
 | `P2P_MAX_ATTEMPTS` | `3` | Attempts per request (failover) |
 | `P2P_FIRST_TOKEN_TIMEOUT_MS` | `120000` | Allows cold model load |
 | `P2P_STALL_TIMEOUT_MS` | `30000` | Max gap between tokens |
-| `P2P_QUEUE_TIMEOUT_MS` | `30000` | Wait for a free node before 503 |
+| `P2P_QUEUE_TIMEOUT_MS` | `0` | How long a new request waits for a free node before 429 `no_capacity` (0 = at once, OpenRouter's rule); default in `shared/src/limits.ts`, quoted on `/docs` |
+| `P2P_FAILOVER_WAIT_MS` | `15000` | How long a failover attempt waits for another free node before 503 `upstream_failed` |
 | `P2P_TOOL_CALL_TIMEOUT_MS` | `180000` | Requests offering tools: first-token and stall timeouts are at least this (Ollama sends a tool call only once complete) |
 | `P2P_NONSTREAM_KEEPALIVE_MS` | `60000` | Non-streaming request still running after this: send 200 + a newline every 15 s (beats Cloudflare's 100 s first-byte limit) |
 | `P2P_REBENCH_INTERVAL_MS` | `21600000` | Re-verify every 6 h |
@@ -353,6 +387,7 @@ from `.env` are seeded as secrets of the user `local-dev`.
 | `P2P_BATCH_CONCURRENCY` | `2` | Batches worked on at once (one line at a time each) |
 | `P2P_BATCH_RETENTION_MS` | `604800000` | Batches and batch files are deleted after 7 days (free-tier DB size) |
 | `P2P_BATCH_MAX_STORAGE_BYTES` | `26214400` | Batch files (inputs + results) one account may keep stored (25 MB); 400 `storage_limit_exceeded` above it |
+| `P2P_OPENROUTER_MODELS` | — | JSON, model id → `{slug?, huggingFaceId?, name?, contextLength?, maxOutputTokens?, quantization?}`: the models listed in the OpenRouter feed (`/network/openrouter/models`) and their OpenRouter ids. Unset = every served model |
 | `P2P_DISCORD_WEBHOOK_URL` | — | Operator alerts to Discord (`orchestrator/src/alerts.ts`): host verified, founding slot claimed, grid empty / recovered. Unset = off. Secret |
 | `SUPABASE_SERVICE_ROLE_KEY` | — | Web (server-only): used only by the Stripe webhook to call `credit_user_from_stripe()` |
 
@@ -405,7 +440,9 @@ balance enforcement~~ (both done in Phase 3), daily ledger roll-ups (free-tier D
   scheduled payout job from the ledger (`MIN_CASH_PAYOUT_MICROCENTS`, holdback for fraud window, minus credit conversions).
   Consider letting Stripe handle pricing for connected accounts (no platform Connect fees) instead of the $2/active-account plan.
 - Signed agent releases (single binary, macOS launchd plist for auto-start), auto-update channel.
-- OpenRouter provider listing: uptime, latency and throughput metrics endpoint.
+- OpenRouter provider listing: ✅ metrics (`/network/metrics`, `/admin/metrics`) and provider feed (`/network/openrouter/models`),
+  decision 22; ✅ a busy grid is an immediate 429 `no_capacity` (request lifecycle step 2). Next: publish a privacy/data
+  policy, set up monthly invoicing to OpenRouter, then apply.
 
 ### Phase 4 — Autonomous ops & marketing scripts
 - Synthetic canary requests per model every N minutes; auto-alerts (free: Discord/Telegram webhook).

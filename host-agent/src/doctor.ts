@@ -11,7 +11,7 @@ import { randomInt } from "node:crypto";
 import WebSocket from "ws";
 import { type HardwareInfo, type ModelInfo, toHttpUrl } from "@p2pai/shared";
 import { JOIN_TOKEN_PREFIX } from "@p2pai/shared/keys";
-import { OLLAMA_CLOUD_HINT, OllamaBackend } from "./backends/ollama";
+import { OLLAMA_CLOUD_HINT, OllamaBackend, cloudModelIds, cloudModelsRejected } from "./backends/ollama";
 import { OpenAiCompatBackend } from "./backends/openai-compat";
 import type { Backend } from "./backends/types";
 import { describeHardware } from "./hardware";
@@ -197,6 +197,23 @@ export async function checkBackend(o: BackendCheckOptions): Promise<{ result: Ch
   const { backend } = o;
   const platform = o.platform ?? process.platform;
   const base = { id: "backend" as const, title: "Model server", data: { kind: backend.kind, url: backend.url } };
+  // Same rule the agent enforces at startup: a cloud tag in --models is an error, not a model to serve.
+  const rejectedCloud = cloudModelIds(o.modelFilter);
+  if (rejectedCloud.length) {
+    return {
+      result: result({
+        ...base,
+        status: "fail",
+        summary: `--models lists :cloud / -cloud models (${rejectedCloud.join(", ")}); VRAMGrid only hosts local GPU models`,
+        fixes: [
+          { say: cloudModelsRejected(rejectedCloud) },
+          ...(backend.kind === "ollama" ? [{ say: "Download a local model (about 2 GB; any chat model works):", run: "ollama pull llama3.2:3b" }] : []),
+        ],
+        data: { ...base.data, rejectedCloud },
+      }),
+      models: [],
+    };
+  }
   let all: ModelInfo[];
   try {
     all = await backend.listModels();
@@ -230,7 +247,7 @@ export async function checkBackend(o: BackendCheckOptions): Promise<{ result: Ch
   const hiddenCloud = backend instanceof OllamaBackend ? backend.hiddenCloudModels : [];
   const details = [
     ...all.map((m) => `${describeModel(m)}${o.modelFilter && !o.modelFilter.includes(m.id) ? "  [not served: excluded by --models]" : ""}`),
-    ...hiddenCloud.map((id) => `${id}  [not served: Ollama cloud proxy, runs on ollama.com; list it in --models to serve it]`),
+    ...hiddenCloud.map((id) => `${id}  [not served: Ollama cloud proxy, runs on ollama.com, not on this machine]`),
   ];
   const data = { ...base.data, models: all.map((m) => m.id), served: served.map((m) => m.id), ...(hiddenCloud.length ? { hiddenCloud } : {}) };
 
@@ -531,7 +548,7 @@ export interface ThroughputOptions {
 
 /**
  * The smallest model with real weights on disk (size > 0), so the cold load is quick and stays under the
- * first-token timeout. Unknown/zero sizes (e.g. a :cloud proxy named in --models) only as a last resort.
+ * first-token timeout. Unknown/zero sizes (some openai-compat servers report none) only as a last resort.
  */
 export function pickBenchmarkModel(models: readonly ModelInfo[]): ModelInfo | undefined {
   const local = models.filter((m) => (m.sizeBytes ?? 0) > 0).sort((a, b) => a.sizeBytes! - b.sizeBytes!);
