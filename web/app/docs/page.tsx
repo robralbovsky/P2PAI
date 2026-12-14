@@ -40,14 +40,22 @@ export const metadata = {
 
 const MB = 1024 * 1024;
 const DEFAULT_MODEL = "llama3.2:3b";
+/** The coding-agent recipes use this coder model whenever the grid serves it (with tools, once any model offers them). */
+const PREFERRED_AGENT_MODEL = "qwen2.5-coder:7b";
 
 export default async function DocsPage() {
   const models = await getModels();
   // Examples use a model the grid serves right now, so they work when pasted.
   const model = models?.find((m) => (m.p2p?.available_hosts ?? 0) > 0)?.id ?? models?.[0]?.id ?? DEFAULT_MODEL;
-  // Coding agents need tool calling, so their recipes use a model a host serves it for, when there is one.
+  // Coding agents need tool calling, so their recipes use a model a host serves it for, when there is one: the coder
+  // model if it qualifies, else the first such model with a free host.
   const toolModels = models?.filter((m) => m.supported_parameters?.includes("tools")) ?? [];
-  const agentModel = toolModels.find((m) => (m.p2p?.available_hosts ?? 0) > 0)?.id ?? toolModels[0]?.id ?? model;
+  const agentCandidates = toolModels.length ? toolModels : (models ?? []);
+  const agentModel =
+    agentCandidates.find((m) => m.id === PREFERRED_AGENT_MODEL)?.id ??
+    toolModels.find((m) => (m.p2p?.available_hosts ?? 0) > 0)?.id ??
+    toolModels[0]?.id ??
+    model;
   const base = `${PUBLIC_API_URL}/v1`;
   const tabs = [
     { label: "Python · streaming", code: pythonSdk(PUBLIC_API_URL, model), hint: "pip install openai · set P2P_API_KEY to your key" },
@@ -167,8 +175,17 @@ export default async function DocsPage() {
               {toolModels.length > 6 ? ", …" : ""})
             </>
           ) : null}
-          . With any other model, a request with tools is a 400 <Code>unsupported_feature</Code>. Small models call tools less reliably than
-          large ones, so pick the largest one that is fast enough. Continue&apos;s Chat and Edit modes and the SDK recipes need no tools.
+          . With any other model, a request with tools is a 400 <Code>unsupported_feature</Code>.
+          {models && toolModels.length === 0 ? (
+            <>
+              {" "}
+              Right now no live model lists <Code>tools</Code> (0 tool-capable hosts), so these agent configs return 400{" "}
+              <Code>unsupported_feature</Code> until a tool-capable host is verified and live; check <Code>/v1/models</Code> for <Code>tools</Code>{" "}
+              before you pick a model.
+            </>
+          ) : null}{" "}
+          Small models call tools less reliably than large ones, so pick the largest one that is fast enough. Continue&apos;s Chat and Edit modes
+          and the SDK recipes need no tools.
         </Notice>
         <div className="mt-6">
           <SnippetTabs tabs={toolTabs} />

@@ -3,7 +3,7 @@
 import type { Metadata } from "next";
 import { A, Bullets, Code, CompareTable, FaqSection, PageHeader, Section } from "@/components/geo";
 import { PUBLIC_API_URL } from "@/lib/env";
-import { COMPARE_PAGES, type Faq, LAST_VERIFIED, STARTER_CREDIT, tierRange } from "@/lib/geo";
+import { COMPARE_PAGES, type Faq, COMPARE_VERIFIED, STARTER_CREDIT, tierRange } from "@/lib/geo";
 import { getModels } from "@/lib/orchestrator";
 
 export const dynamic = "force-dynamic";
@@ -55,7 +55,7 @@ export default async function CodingAgentModelsPage() {
 
   return (
     <article className="mx-auto max-w-4xl space-y-12 pb-10">
-      <PageHeader eyebrow="compare" title={PAGE.title} updated={LAST_VERIFIED}>
+      <PageHeader eyebrow="compare" title={PAGE.title} updated={COMPARE_VERIFIED}>
         <p>
           <b className="text-zinc-100">
             For OpenCode, the cheapest option is any OpenAI-compatible open-weight API with tool calling (VRAMGrid, OpenRouter or Together AI), or free

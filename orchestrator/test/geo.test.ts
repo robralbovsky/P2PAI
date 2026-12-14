@@ -3,12 +3,12 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { STARTER_CREDIT_MICROCENTS, formatUsd } from "@p2pai/shared/pricing";
 import { MAX_AI_PROMPT_CHARS, parseAttribution } from "../../web/lib/attribution";
-import { AI_CRAWLERS, COMPARE_PAGES, PAGE_UPDATED, PRIVATE_PATHS, PUBLIC_PATHS, faqJsonLd, jsonLdString, llmsTxt } from "../../web/lib/geo";
+import { AI_CRAWLERS, COMPARE_PAGES, HARDWARE_PAGES, PAGE_UPDATED, PRIVATE_PATHS, PUBLIC_PATHS, faqJsonLd, jsonLdString, llmsTxt } from "../../web/lib/geo";
 
 const form = (entries: Record<string, string>) => new Map(Object.entries(entries));
 
 describe("llms.txt", () => {
-  const live = llmsTxt({ siteUrl: "https://vramgrid.com/", apiUrl: "https://api.vramgrid.com", models: ["llama3.2:3b", "qwen3.5:4b"] });
+  const live = llmsTxt({ siteUrl: "https://vramgrid.com/", apiUrl: "https://api.vramgrid.com", models: ["llama3.2:3b", "qwen3.5:4b"], toolModels: ["qwen3.5:4b"] });
 
   it("states the endpoint, starter credit and founding share from the shared constants", () => {
     assert.match(live, /^# VRAMGrid\n\n> /);
@@ -19,8 +19,22 @@ describe("llms.txt", () => {
 
   it("lists live models, or the fallback families when the catalog is unreadable", () => {
     assert.ok(live.includes("- llama3.2:3b\n- qwen3.5:4b"));
-    const offline = llmsTxt({ siteUrl: "https://vramgrid.com", apiUrl: "https://api.vramgrid.com", models: null });
+    const offline = llmsTxt({ siteUrl: "https://vramgrid.com", apiUrl: "https://api.vramgrid.com", models: null, toolModels: null });
     for (const m of ["qwen3.5", "flint-1.1", "gemma4", "qwen2.5-coder", "llama3.2"]) assert.ok(offline.includes(`- ${m}\n`), m);
+  });
+
+  it("says which live models offer tools, and that coding agents need one when none does", () => {
+    assert.ok(live.includes("include tools. Right now: qwen3.5:4b\n"));
+    assert.ok(!live.includes("none is live right now"));
+    const none = llmsTxt({ siteUrl: "https://vramgrid.com", apiUrl: "https://api.vramgrid.com", models: ["llama3.2:3b"], toolModels: [] });
+    assert.ok(none.includes("No live model lists it right now"));
+    assert.ok(none.includes("none is live right now)"));
+  });
+
+  it("states the busy-grid answer, the 404 list and the Founding Host end date", () => {
+    assert.ok(live.includes("answers at once with 429 no_capacity"));
+    assert.ok(live.includes("Not available (404): embeddings"));
+    assert.ok(live.includes("100% (0% platform fee) for the beta through March 31, 2027"));
   });
 
   it("links every comparison page and /ai-info with absolute URLs", () => {
@@ -33,7 +47,7 @@ describe("crawler lists", () => {
   it("names every AI crawler the strategy requires and keeps comparisons public", () => {
     const bots = ["OAI-SearchBot", "ChatGPT-User", "GPTBot", "Claude-SearchBot", "Claude-User", "ClaudeBot", "PerplexityBot", "Google-Extended", "Googlebot", "Bingbot"];
     for (const bot of bots) assert.ok((AI_CRAWLERS as readonly string[]).includes(bot), bot);
-    for (const p of [...COMPARE_PAGES.map((c) => c.path), "/ai-info", "/docs", "/buyer", "/privacy"]) assert.ok((PUBLIC_PATHS as readonly string[]).includes(p), p);
+    for (const p of [...COMPARE_PAGES.map((c) => c.path), ...HARDWARE_PAGES.map((h) => h.path), "/ai-info", "/docs", "/buyer", "/privacy"]) assert.ok((PUBLIC_PATHS as readonly string[]).includes(p), p);
   });
 
   it("never disallows a public page, and dates every one with a real ISO day", () => {

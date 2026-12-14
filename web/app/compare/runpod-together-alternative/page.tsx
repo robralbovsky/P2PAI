@@ -2,7 +2,7 @@
 import type { Metadata } from "next";
 import { A, Bullets, Code, CompareTable, FaqSection, PageHeader, Section } from "@/components/geo";
 import { PUBLIC_API_URL } from "@/lib/env";
-import { BATCH_DISCOUNT_PCT, COMPARE_PAGES, type Faq, HOST_SHARE_PCT, LAST_VERIFIED, STARTER_CREDIT, tierRange } from "@/lib/geo";
+import { BATCH_DISCOUNT_PCT, COMPARE_PAGES, type Faq, HOST_SHARE_PCT, COMPARE_VERIFIED, STARTER_CREDIT, tierRange } from "@/lib/geo";
 
 const PAGE = COMPARE_PAGES[1]!;
 const DESCRIPTION =
@@ -43,7 +43,7 @@ const FAQS: Faq[] = [
 export default function RunpodTogetherAlternativePage() {
   return (
     <article className="mx-auto max-w-4xl space-y-12 pb-10">
-      <PageHeader eyebrow="compare" title={PAGE.title} updated={LAST_VERIFIED}>
+      <PageHeader eyebrow="compare" title={PAGE.title} updated={COMPARE_VERIFIED}>
         <p>
           <b className="text-zinc-100">
             RunPod is best for teams that want to rent dedicated GPUs and run their own stack; Together AI is best for production workloads on large

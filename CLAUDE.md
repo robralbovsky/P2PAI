@@ -263,7 +263,9 @@ Read it before changing anything; update it when a decision changes.
     assistants), `/compare/*` (three comparison pages, each with a `FAQPage` JSON-LD built from the same strings it shows) and
     `/llms.txt` (route handler, live model list with a fallback) take prices and limits from `@p2pai/shared`, and tool-calling
     availability from the live catalog. Competitor claims stay general; re-check every claim and bump `LAST_VERIFIED` when the
-    product changes. `app/robots.ts` names the AI crawlers explicitly (search, assistant and training crawlers); `app/sitemap.ts` lists `PUBLIC_PATHS`
+    product changes (`/compare/*` carry their own `COMPARE_VERIFIED`, so a fact refresh never re-dates them). Hardware-fit host pages
+    (`HARDWARE_PAGES`, e.g. `/host/rtx-3070-8gb`) state measured numbers from one dated run plus a dated `/v1/models` capture; rates
+    come from `@p2pai/shared`. The Founding Host end date (`FOUNDING_HOST_BETA_END`) is copy only, settled by hand. `app/robots.ts` names the AI crawlers explicitly (search, assistant and training crawlers); `app/sitemap.ts` lists `PUBLIC_PATHS`
     with `PAGE_UPDATED` as lastmod (bump a page's date when its text changes, never per build); `next.config.ts` 308-redirects
     www.vramgrid.com to the apex, query kept so `?ref=` survives; the proxy skips
     robots.txt / sitemap.xml / llms.txt. The global footer links all of them.

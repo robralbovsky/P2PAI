@@ -9,15 +9,29 @@ import {
   HOST_PAYOUT_SHARE,
   PRICE_TIERS,
   STARTER_CREDIT_MICROCENTS,
+  TRUSTED_HOST_SHARE,
   formatUsd,
   perMillionUsd,
 } from "@p2pai/shared/pricing";
 
-/** The day the facts below were last checked against the code and the live grid (ISO date). */
-export const LAST_VERIFIED = "2026-12-10";
+/** The day the facts below (/ai-info, /llms.txt) were last checked against the code and the live grid (ISO date). */
+export const LAST_VERIFIED = "2026-12-13";
+/**
+ * The day the /compare pages were last re-checked. Kept apart from LAST_VERIFIED so a fact refresh of /ai-info and
+ * /llms.txt never re-dates comparison pages nobody re-read.
+ */
+export const COMPARE_VERIFIED = "2026-12-10";
+
+/**
+ * The Founding Host Beta's end: the first FOUNDING_HOST_SLOTS hosts keep 100% until this day, or until every slot is
+ * filled and verified, whichever comes first. A business term settled by hand by the operator, not by billing code, so it
+ * lives here with the public copy rather than in the billing code.
+ */
+export const FOUNDING_HOST_BETA_END = "March 31, 2027";
 
 export const STARTER_CREDIT = formatUsd(STARTER_CREDIT_MICROCENTS);
 export const HOST_SHARE_PCT = `${Math.round(HOST_PAYOUT_SHARE * 100)}%`;
+export const TRUSTED_HOST_SHARE_PCT = `${Math.round(TRUSTED_HOST_SHARE * 100)}%`;
 export const BATCH_DISCOUNT_PCT = `${Math.round((1 - BATCH_PRICE_MULTIPLIER) * 100)}%`;
 export { DEFAULT_MAX_CONCURRENT_PER_USER, DEFAULT_RATE_LIMIT_RPM, FOUNDING_HOST_SLOTS };
 
@@ -64,11 +78,29 @@ export const COMPARE_PAGES: readonly ComparePage[] = [
   },
 ];
 
+/** Hardware-fit pages for hosts (measured on a real machine; `tested` is the day of the run, shown on the page). */
+export interface HardwarePage {
+  path: `/host/${string}`;
+  /** The day of the measured run (ISO date): the page's "Last updated" and sitemap lastmod. */
+  tested: string;
+}
+export const HARDWARE_PAGES: readonly HardwarePage[] = [{ path: "/host/rtx-3070-8gb", tested: "2026-12-13" }];
+
 /**
  * Public, indexable pages (sitemap; robots allows them to every crawler). Private areas stay out. /host and /buyer are
  * public when signed out (setup guide, API overview); their dashboards render only for a signed-in user.
  */
-export const PUBLIC_PATHS = ["/", "/buyer", "/pricing", "/docs", "/host", "/ai-info", "/privacy", ...COMPARE_PAGES.map((p) => p.path)] as const;
+export const PUBLIC_PATHS = [
+  "/",
+  "/buyer",
+  "/pricing",
+  "/docs",
+  "/host",
+  ...HARDWARE_PAGES.map((p) => p.path),
+  "/ai-info",
+  "/privacy",
+  ...COMPARE_PAGES.map((p) => p.path),
+] as const;
 /** Never useful to a crawler: auth callbacks, API proxies. */
 export const PRIVATE_PATHS = ["/auth/", "/api/"] as const;
 /**
@@ -79,11 +111,12 @@ export const PAGE_UPDATED: Readonly<Record<(typeof PUBLIC_PATHS)[number], string
   "/": "2026-12-01",
   "/buyer": "2026-12-12",
   "/pricing": "2026-12-01",
-  "/docs": "2026-12-08",
+  "/docs": "2026-12-13",
   "/host": "2026-12-03",
+  ...Object.fromEntries(HARDWARE_PAGES.map((p) => [p.path, p.tested])),
   "/ai-info": LAST_VERIFIED,
   "/privacy": "2026-12-09",
-  ...Object.fromEntries(COMPARE_PAGES.map((p) => [p.path, LAST_VERIFIED])),
+  ...Object.fromEntries(COMPARE_PAGES.map((p) => [p.path, COMPARE_VERIFIED])),
 };
 /**
  * Crawlers named explicitly in robots.txt: AI search and assistant fetchers, the AI training crawlers (GPTBot, ClaudeBot,
@@ -122,13 +155,34 @@ export function jsonLdString(value: unknown): string {
 }
 
 /** /llms.txt (llmstxt.org format: H1, blockquote summary, sections of links). */
-export function llmsTxt({ siteUrl, apiUrl, models }: { siteUrl: string; apiUrl: string; models: readonly string[] | null }): string {
+export function llmsTxt({
+  siteUrl,
+  apiUrl,
+  models,
+  toolModels,
+}: {
+  siteUrl: string;
+  apiUrl: string;
+  models: readonly string[] | null;
+  /** Live models whose supported_parameters include tools; null when the catalog can't be read. */
+  toolModels: readonly string[] | null;
+}): string {
   const site = siteUrl.replace(/\/+$/, "");
   const api = `${apiUrl.replace(/\/+$/, "")}/v1`;
   const { cheapest, dearest } = tierRange();
   const modelLines = models?.length
     ? [`Live right now (from GET ${api}/models):`, ...models.map((m) => `- ${m}`)]
     : [`Model families recently served (the live list is at GET ${api}/models):`, ...FALLBACK_MODEL_FAMILIES.map((m) => `- ${m}`)];
+  const tools =
+    toolModels === null
+      ? `- Tool calling works only on models whose supported_parameters include tools; check GET ${api}/models for which ones do`
+      : toolModels.length
+        ? `- Tool calling works only on models whose supported_parameters include tools. Right now: ${toolModels.join(", ")}`
+        : "- Tool calling works only on models whose supported_parameters include tools. No live model lists it right now, so coding agents that need tools will not work until one does";
+  const agentRecipes =
+    toolModels !== null && toolModels.length === 0
+      ? " (coding-agent recipes need a tool-capable model; none is live right now)"
+      : " (coding-agent recipes need a tool-capable model)";
   return [
     "# VRAMGrid",
     "",
@@ -142,8 +196,10 @@ export function llmsTxt({ siteUrl, apiUrl, models }: { siteUrl: string; apiUrl: 
     `- Free starter credit: ${STARTER_CREDIT} for every new account, no card needed`,
     `- Pricing: pay per token, prepaid, no subscription. ${cheapest} to ${dearest} per 1M tokens by model size; Batch API ${BATCH_DISCOUNT_PCT} off`,
     "- Failed requests are free; if a host drops mid-answer another host continues on the same response",
-    `- Limits: ${DEFAULT_RATE_LIMIT_RPM} requests/min per key, ${DEFAULT_MAX_CONCURRENT_PER_USER} concurrent requests per account`,
-    `- Hosts keep ${HOST_SHARE_PCT} of what buyers pay; the first ${FOUNDING_HOST_SLOTS} Founding Hosts keep 100% (0% platform fee)`,
+    `- Limits: ${DEFAULT_RATE_LIMIT_RPM} requests/min per key, ${DEFAULT_MAX_CONCURRENT_PER_USER} concurrent requests per account. No queue: if every host serving a model is busy, the API answers at once with 429 no_capacity and Retry-After`,
+    tools,
+    "- Not available (404): embeddings, Responses API, legacy completions, images, audio, moderations, assistants, fine-tuning, GET /models/{id}. The Anthropic Messages API is not served",
+    `- Hosts keep ${HOST_SHARE_PCT} of what buyers pay (${TRUSTED_HOST_SHARE_PCT} on :trusted); the first ${FOUNDING_HOST_SLOTS} Founding Hosts keep 100% (0% platform fee) for the beta through ${FOUNDING_HOST_BETA_END}, or until all ${FOUNDING_HOST_SLOTS} slots are filled and verified`,
     "- Open-weight models only (no GPT, Claude or Gemini). Hosts are consumer machines, so there is no SLA and capacity is small and growing",
     "",
     "## Models",
@@ -153,7 +209,7 @@ export function llmsTxt({ siteUrl, apiUrl, models }: { siteUrl: string; apiUrl: 
     "## Quickstart",
     "",
     `- [Create an account (${STARTER_CREDIT} free credit)](${site}/login?mode=signup&next=/buyer)`,
-    `- [API docs](${site}/docs): endpoints, limits, errors, OpenAI SDK and coding-agent recipes`,
+    `- [API docs](${site}/docs): endpoints, limits, errors, OpenAI SDK and coding-agent recipes${agentRecipes}`,
     `- [Pricing](${site}/pricing): rate card and live per-model rates`,
     `- [Become a host](${site}/host): run the agent on a Mac or NVIDIA GPU and earn`,
     "",
